@@ -14,7 +14,7 @@ Designed to merge mathematical purity with modern readability, Cera replaces tra
 * **Switch Guard Clauses:** Memory-safe "test-then-bind" pattern evaluation using `if (condition)` guards.
 * **Tail Call Optimization (TCO):** $O(1)$ spatial complexity for unbounded recursive loops, preventing stack overflow exceptions during iterative algorithms.
 * **Standalone Bytecode:** The C# compiler lowers `.cera` source files into a highly dense `.cerabc` Intermediate Representation, executed deterministically by the C-based CeraVM.
-* 
+  
 ## Installation & Setup
 
 The Cera toolchain is distributed as pre-compiled, self-contained binaries to ensure predictable deployment across diverse host operating systems.
