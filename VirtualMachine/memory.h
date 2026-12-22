@@ -26,6 +26,7 @@ typedef struct {
 typedef struct {
     PoolSharedState *shared;
     ThreadArena *arena_ptr;
+    uint16_t thread_depth;
 } PoolWorkerState;
 
 typedef struct {
@@ -33,6 +34,7 @@ typedef struct {
     Module *active_module;
     ThreadArena *arena_ptr;
     CeraValue result;
+    uint16_t thread_depth;
 } InvokeWorkerState;
 
 typedef struct {
@@ -43,6 +45,7 @@ typedef struct {
     int chunk_size;
     CeraValue init_val;
     CeraValue result;
+    uint16_t thread_depth;
 } FoldWorkerState;
 
 extern _Thread_local ThreadArena* current_arena;
@@ -54,6 +57,9 @@ Obj* allocateObject(size_t size, uint8_t type);
 ObjClosure* newClosure(int function_index, uint8_t arity, uint8_t upvalue_count);
 
 ObjString* newString(const char* text);
+ObjString* newStringOfLength(const char* text, uint32_t length);
+uint32_t utf8_decode(const char* text, uint32_t length, uint32_t* size);
+uint32_t utf8_encode(int64_t code_point, char* buffer);
 ObjArray* newArray(int length);
 ObjADT* newOption(bool is_some, CeraValue payload);
 ObjADT* newResult(bool is_ok, CeraValue payload);

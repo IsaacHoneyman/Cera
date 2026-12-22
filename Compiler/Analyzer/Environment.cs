@@ -19,6 +19,19 @@ public class Environment(Environment? parent = null)
         return null;
     }
 
+    public (Symbol? Symbol, string Name) ResolveValue(string mangledName, string name)
+    {
+        if (locals.TryGetValue(mangledName, out var hidden)) return (hidden, mangledName);
+        if (locals.TryGetValue(name, out var symbol) && symbol is not GenericParamSymbol) return (symbol, name);
+        return parent != null ? parent.ResolveValue(mangledName, name) : (null, name);
+    }
+
+    public TypeSymbol? ResolveType(string name)
+    {
+        if (locals.TryGetValue(name, out var symbol) && symbol is TypeSymbol type) return type;
+        return parent?.ResolveType(name);
+    }
+
     public IEnumerable<Symbol> GetLocalSymbols() { return locals.Values; }
 
     public void MergeFrom(Environment other)

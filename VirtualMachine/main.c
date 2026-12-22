@@ -49,18 +49,19 @@ int main(int argc, char** argv) {
 
     log_info("Module loaded successfully. Function count: %d", module->function_count);
 
-    VM vm;
+    static VM vm; // too big for the C stack
     initVM(&vm, module, cera_argc, cera_argv);
     int exit_code = runVM(&vm); 
     if (exit_code == 1) {
         log_error("Virtual Machine terminated");
         return 1;
     }
+    exit_code = (int)pop(&vm).as.int_val;
     freeVM(&vm);
 
     freeModule(module);
     log_info("Virtual Machine finished cleanly");
     
     close_logger();
-    return 0;
+    return exit_code;
 }

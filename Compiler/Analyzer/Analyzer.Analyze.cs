@@ -8,17 +8,16 @@ public partial class Analyzer
 {
     private void AnalyzeFunction(FuncDeclNode func)
     {
+        var fileEnv = currentEnv;
         currentEnv = new(currentEnv);
 
         if (func.GenericTypeParams != null)
         {
             foreach (var gen in func.GenericTypeParams.Identifiers)
-            {
-                if (currentEnv.Resolve(gen.Lexeme) != null)
-                    FatalError($"Duplicate generic parameter '{gen.Lexeme}' in function '{func.Identifier.Lexeme}'", gen);
                 currentEnv.Define(gen.Lexeme, new GenericParamSymbol(gen));
-            }
         }
+
+        currentEnv = new(currentEnv); // so params can't overwrite generics
 
         HashSet<string> paramNames = [];
         foreach (var param in func.Parameters)
@@ -40,7 +39,7 @@ public partial class Analyzer
         ITypeAST actualBodyType = AnalyzeExpression(func.Body);
         ValidateTypeExists(func.ReturnType, GetCurrentGenericScope());
         Unify(func.ReturnType, actualBodyType, func.Identifier);
-        currentEnv = currentEnv.Parent;
+        currentEnv = fileEnv;
     }
 
     private ITypeAST AnalyzeExpression(IExprAST expr)
@@ -78,8 +77,7 @@ public partial class Analyzer
                     // --- Branch 1: Simple Identifier (Preserves Lambda Recursion) ---
                     if (varDecl.Initializer is LambdaExpr lambda)
                     {
-                        ITypeAST freshType = GenerateTypeVariable();
-                        currentEnv.Define(idPat.Identifier.Lexeme, new VarSymbol(idPat.Identifier, freshType));
+                        currentEnv.Define(idPat.Identifier.Lexeme, new VarSymbol(idPat.Identifier, LambdaSignature(lambda)));
                     }
 
                     var initType = AnalyzeExpression(varDecl.Initializer);
@@ -135,13 +133,14 @@ public partial class Analyzer
         string name = id.Identifier.Lexeme;
         string mangledName = $"_hidden_{id.Identifier.File ?? "unknown"}_{name}";
 
-        Symbol? sym = currentEnv?.Resolve(mangledName) ?? currentEnv?.Resolve(name);
+        var (sym, resolvedName) = currentEnv!.ResolveValue(mangledName, name);
         if (sym == null) FatalError($"Undefined identifier '{name}'", id.Identifier);
 
-        resolvedNames[id] = currentEnv?.Resolve(mangledName) != null ? mangledName : name;
+        resolvedNames[id] = resolvedName;
 
         return sym switch
         {
+            VarSymbol { IsGlobal: true } gSym => InstantiateFree(gSym.Type!, []),
             VarSymbol vSym => vSym.Type ?? FatalErrorReturn($"Variable '{name}' lacks a resolved type", id.Identifier),
             FuncSymbol fSym => Instantiate(
                 fSym.Type ?? FatalErrorReturn($"Function '{name}' lacks a resolved type signature", id.Identifier),
@@ -156,12 +155,13 @@ public partial class Analyzer
     {
         currentEnv = new Environment(currentEnv);
 
-        List<ITypeAST> paramTypes = [];
+        HashSet<string> paramNames = [];
         foreach (var param in lambda.Parameters)
         {
+            if (!paramNames.Add(param.Identifier.Lexeme))
+                FatalError($"Duplicate parameter name '{param.Identifier.Lexeme}' in lambda", param.Identifier);
             ValidateTypeExists(param.DeclaredType, GetCurrentGenericScope());
             currentEnv.Define(param.Identifier.Lexeme, new VarSymbol(param.Identifier, param.DeclaredType));
-            paramTypes.Add(param.DeclaredType);
         }
 
         ITypeAST bodyType = AnalyzeExpression(lambda.Body);
@@ -170,6 +170,13 @@ public partial class Analyzer
         Unify(lambda.ReturnType, bodyType, lambda.Parameters.FirstOrDefault()?.Identifier ?? intrT["unit"]);
 
         currentEnv = currentEnv.Parent;
+
+        return LambdaSignature(lambda);
+    }
+
+    private FuncType LambdaSignature(LambdaExpr lambda)
+    {
+        List<ITypeAST> paramTypes = [.. lambda.Parameters.Select(p => p.DeclaredType)];
 
         ITypeAST expectedParamType;
         if (paramTypes.Count == 0) expectedParamType = new BaseType(intrT["unit"]);
@@ -184,15 +191,25 @@ public partial class Analyzer
         int expectedCount = parameters.Count;
         int providedCount = arguments.Count;
 
+        CheckArgumentCount(expectedCount, providedCount, funcName, errorToken);
+
         if (providedCount < expectedCount)
         {
             for (int i = providedCount; i < expectedCount; i++)
             {
                 var param = parameters[i];
                 if (param.Initializer != null) arguments.Add(param.Initializer);
+                else if (expectedCount == 1 && param.DeclaredType is BaseType { TypeName.Tag: TokenType.Unit }) // f() is f(())
+                    arguments.Add(new LiteralExpr(new(TokenType.Unit, "()", errorToken.Line, errorToken.Column, errorToken.File)));
                 else FatalError($"Missing required argument for parameter '{param.Identifier.Lexeme}' in call to '{funcName}'", errorToken);
             }
         }
+    }
+
+    private void CheckArgumentCount(int expectedCount, int providedCount, string funcName, Token errorToken)
+    {
+        if (providedCount > expectedCount && !(expectedCount == 0 && providedCount == 1)) // f(()) is f()
+            FatalError($"Too many arguments in call to '{funcName}', expected {expectedCount} got {providedCount}", errorToken);
     }
 
     private ITypeAST AnalyzeCall(CallExpr call)
@@ -201,11 +218,17 @@ public partial class Analyzer
         {
             string name = id.Identifier.Lexeme;
             string mangledName = $"_hidden_{id.Identifier.File ?? "unknown"}_{name}";
-            Symbol? sym = currentEnv?.Resolve(mangledName) ?? currentEnv?.Resolve(name);
+            var (sym, _) = currentEnv!.ResolveValue(mangledName, name);
 
             if (sym is FuncSymbol fSym && fSym.Parameters != null) // exclude intrinsics
             {
                 InjectDefaultArguments(fSym.Parameters, call.Arguments, name, id.Identifier);
+            }
+            else if (sym is FuncSymbol intrSym)
+            {
+                CheckArgumentCount(intrSym.Arity, call.Arguments.Count, name, id.Identifier);
+                if (call.Arguments.Count < intrSym.Arity)
+                    FatalError($"Missing required arguments in call to '{name}', expected {intrSym.Arity} got {call.Arguments.Count}", id.Identifier);
             }
             else if (sym is ExternSymbol eSym)
             {
@@ -244,7 +267,7 @@ public partial class Analyzer
                 Unify(new BaseType(intrT["int"]), rightType, unary.Operator);
                 return rightType;
             case TokenType.Minus: // -
-                return rightType;
+                return EnsureNumeric(rightType, unary.Operator);
             default:
                 return FatalErrorReturn($"Unknown unary operator '{unary.Operator.Lexeme}'", unary.Operator);
         }
@@ -423,6 +446,14 @@ public partial class Analyzer
         return tailType;
     }
 
+    private Dictionary<string, ITypeAST> FreshGenerics(ConstructorSymbol con)
+    {
+        Dictionary<string, ITypeAST> subs = [];
+        if (con.ParentType is GenericType gt)
+            foreach (var gen in gt.TypeArguments) subs[((BaseType)gen).TypeName.Lexeme] = GenerateTypeVariable();
+        return subs;
+    }
+
     private ITypeAST AnalyzeConstructorPattern(ConPattern con)
     {
         string cName = con.ConstructorName.Lexeme;
@@ -433,18 +464,16 @@ public partial class Analyzer
         if (sym is not ConstructorSymbol cSym)
             return FatalErrorReturn($"Undefined constructor '{cName}'", con.ConstructorName);
 
-        List<Token> adtGenerics = [];
-        if (cSym.ParentType is GenericType gt && currentEnv!.Resolve(gt.BaseName.Lexeme) is TypeSymbol tSym)
-            adtGenerics = tSym.GenericParams;
-
-        Dictionary<string, ITypeAST> subs = [];
-        foreach (var gen in adtGenerics) subs[gen.Lexeme] = GenerateTypeVariable();
+        Dictionary<string, ITypeAST> subs = FreshGenerics(cSym);
 
         ITypeAST instantiatedParent = Replace(cSym.ParentType, subs);
         ITypeAST? instantiatedPayload = cSym.PayloadType != null ? Replace(cSym.PayloadType, subs) : null;
 
         if (instantiatedPayload != null)
         {
+            if (con.PayloadPatterns.Count == 0)
+                FatalError($"Constructor '{cName}' has a payload of type '{Diagnostics.TypeString(instantiatedPayload)}', but the pattern is missing it", con.ConstructorName);
+
             ITypeAST actualPayloadType = con.PayloadPatterns.Count > 1
                 ? new TupleType([.. con.PayloadPatterns.Select(AnalyzePattern)])
                 : AnalyzePattern(con.PayloadPatterns[0]);
@@ -467,12 +496,7 @@ public partial class Analyzer
         if (sym is not ConstructorSymbol cSym)
             return FatalErrorReturn($"Undefined constructor '{cName}'", con.ConstructorName);
 
-        List<Token> gens = [];
-        if (cSym.ParentType is GenericType gt && currentEnv!.Resolve(gt.BaseName.Lexeme) is TypeSymbol tSym)
-            gens = tSym.GenericParams;
-
-        Dictionary<string, ITypeAST> subs = [];
-        foreach (var gen in gens) subs[gen.Lexeme] = GenerateTypeVariable();
+        Dictionary<string, ITypeAST> subs = FreshGenerics(cSym);
 
         ITypeAST instantiatedParent = Replace(cSym.ParentType, subs);
         ITypeAST? instantiatedPayload = cSym.PayloadType != null ? Replace(cSym.PayloadType, subs) : null;

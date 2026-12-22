@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <ffi.h>
@@ -18,6 +19,7 @@
 #define dlsym(handle, symbol) (void *)GetProcAddress((HMODULE)handle, symbol)
 #define RTLD_NOW 0
 #define RTLD_GLOBAL 0
+#define LIB_EXTENSION ".dll"
 
 static char dlerror_buf[256];
 static char *dlerror(void)
@@ -32,6 +34,11 @@ static char *dlerror(void)
 }
 #else
 #include <dlfcn.h>
+#ifdef __APPLE__
+#define LIB_EXTENSION ".dylib"
+#else
+#define LIB_EXTENSION ".so"
+#endif
 #endif
 
 // #define DEBUG_TRACE_EXECUTION // to comment out for actual builds
@@ -63,6 +70,7 @@ void initVM(VM *vm, Module *module, int argc, char **argv)
     vm->frame_count = 0;
     vm->active_module = module;
     vm->open_upvalues = NULL;
+    vm->thread_depth = 0;
 
     if (module->entry_index == -1)
     {
@@ -125,8 +133,8 @@ void initVM(VM *vm, Module *module, int argc, char **argv)
         bool b_is_str_like = (b.tag == VAL_STRING || b.tag == VAL_LIST);                                             \
         if (a_is_str_like && b_is_str_like)                                                                          \
         {                                                                                                            \
-            char *strA = flatten_char_list(a);                                                                       \
-            char *strB = flatten_char_list(b);                                                                       \
+            char *strA = flatten_char_list(a, NULL);                                                                 \
+            char *strB = flatten_char_list(b, NULL);                                                                 \
             res.as.int_val = (strcmp(strA, strB) op 0) ? 1 : 0;                                                      \
             free(strA);                                                                                              \
             free(strB);                                                                                              \
@@ -195,8 +203,8 @@ void initVM(VM *vm, Module *module, int argc, char **argv)
         bool cond = false;                             \
         if (a.tag == VAL_STRING || a.tag == VAL_LIST)  \
         {                                              \
-            char *strA = flatten_char_list(a);         \
-            char *strB = flatten_char_list(b);         \
+            char *strA = flatten_char_list(a, NULL);   \
+            char *strB = flatten_char_list(b, NULL);   \
             cond = (strcmp(strA, strB) op 0);          \
             free(strA);                                \
             free(strB);                                \
@@ -247,11 +255,60 @@ static CompiledFunction *get_function(Module *module, int target_index)
     return NULL;
 }
 
-static int call_function(VM *vm, ObjClosure *closure, uint8_t arg_count)
+// f(a, b) and f((a, b)) have the same type, as do f() and f(())
+static uint8_t adapt_arguments(VM *vm, uint8_t arg_count, uint8_t arity)
+{
+    if (arity == 0)
+    {
+        release(pop(vm));
+    }
+    else if (arg_count == 0)
+    {
+        CeraValue unit;
+        unit.tag = VAL_UNIT;
+        unit.as.int_val = 0;
+        push(vm, unit);
+    }
+    else if (arity == 1)
+    {
+        ObjTuple *tuple = (ObjTuple *)allocateObject(sizeof(ObjTuple), VAL_TUPLE);
+        tuple->length = arg_count;
+        tuple->elements = malloc(sizeof(CeraValue) * arg_count);
+        for (int i = arg_count - 1; i >= 0; i--)
+            tuple->elements[i] = pop(vm);
+
+        CeraValue packed;
+        packed.tag = VAL_TUPLE;
+        packed.as.obj = (Obj *)tuple;
+        push(vm, packed);
+    }
+    else
+    {
+        CeraValue packed = pop(vm);
+        ObjTuple *tuple = (ObjTuple *)packed.as.obj;
+        for (int i = 0; i < tuple->length; i++)
+        {
+            retain(tuple->elements[i]);
+            push(vm, tuple->elements[i]);
+        }
+        release(packed);
+    }
+    return arity;
+}
+
+static inline bool stack_is_full(VM *vm)
+{
+    return vm->frame_count == FRAMES_MAX || vm->stack_top > vm->stack + STACK_MAX - STACK_RESERVE;
+}
+
+int call_function(VM *vm, ObjClosure *closure, uint8_t arg_count)
 {
     CompiledFunction *func = get_function(vm->active_module, closure->function_index);
 
-    if (vm->frame_count == FRAMES_MAX)
+    if (arg_count != func->arity)
+        arg_count = adapt_arguments(vm, arg_count, func->arity);
+
+    if (stack_is_full(vm))
     {
         log_error("Stack overflow, infinite recursion detected");
         return 1;
@@ -269,7 +326,10 @@ static int call_static_function(VM *vm, uint32_t func_index, uint8_t arg_count)
 {
     CompiledFunction *func = get_function(vm->active_module, func_index);
 
-    if (vm->frame_count == FRAMES_MAX)
+    if (arg_count != func->arity)
+        arg_count = adapt_arguments(vm, arg_count, func->arity);
+
+    if (stack_is_full(vm))
     {
         log_error("Stack overflow, infinite recursion detected");
         return 1;
@@ -284,47 +344,32 @@ static int call_static_function(VM *vm, uint32_t func_index, uint8_t arg_count)
     return 0;
 }
 
-char *flatten_char_list(CeraValue val)
+char *flatten_char_list(CeraValue val, uint32_t *length)
 {
+    char *buf;
+    uint32_t size = 0;
+
     if (val.tag == VAL_STRING)
     {
         ObjString *str = (ObjString *)val.as.obj;
-        char *buf = malloc(str->length + 1);
-        strcpy(buf, str->chars);
-        return buf;
+        size = str->length;
+        buf = malloc(size + 1);
+        memcpy(buf, str->chars, size);
     }
-
-    if (val.tag == VAL_LIST)
+    else
     {
-        int len = 0;
-        ObjList *curr = (ObjList *)val.as.obj;
-
-        while (curr != NULL)
-        {
+        size_t len = 0;
+        for (ObjList *curr = (ObjList *)val.as.obj; val.tag == VAL_LIST && curr != NULL; curr = (ObjList *)curr->tail.as.obj)
             len++;
-            if (curr->tail.tag != VAL_LIST)
-                break;
-            curr = (ObjList *)curr->tail.as.obj;
-        }
 
-        char *buf = malloc(len + 1);
-        curr = (ObjList *)val.as.obj;
-
-        for (int i = 0; i < len; i++)
-        {
-            if (curr == NULL)
-                break;
-            buf[i] = (char)curr->head.as.int_val;
-            if (curr->tail.tag != VAL_LIST)
-                break;
-            curr = (ObjList *)curr->tail.as.obj;
-        }
-        buf[len] = '\0';
-        return buf;
+        buf = malloc(len * 4 + 1); // max 4 bytes per char
+        for (ObjList *curr = (ObjList *)val.as.obj; len > 0; curr = (ObjList *)curr->tail.as.obj, len--)
+            size += utf8_encode(curr->head.as.int_val, buf + size);
     }
 
-    char *buf = malloc(1);
-    buf[0] = '\0';
+    buf[size] = '\0';
+    if (length != NULL)
+        *length = size;
     return buf;
 }
 
@@ -350,8 +395,9 @@ static CeraValue seq_cursor_head(SeqCursor *c)
     {
         ObjString *s = (ObjString *)c->val.as.obj;
         CeraValue h;
+        uint32_t size;
         h.tag = VAL_CHAR;
-        h.as.int_val = (uint32_t)(unsigned char)s->chars[c->idx];
+        h.as.int_val = utf8_decode(s->chars + c->idx, s->length - c->idx, &size);
         return h;
     }
     return ((ObjList *)c->val.as.obj)->head;
@@ -361,7 +407,10 @@ static void seq_cursor_advance(SeqCursor *c)
 {
     if (c->val.tag == VAL_STRING)
     {
-        c->idx++;
+        ObjString *s = (ObjString *)c->val.as.obj;
+        uint32_t size;
+        utf8_decode(s->chars + c->idx, s->length - c->idx, &size);
+        c->idx += size;
         return;
     }
     c->val = ((ObjList *)c->val.as.obj)->tail;
@@ -389,6 +438,7 @@ static bool sequences_equal(CeraValue a, CeraValue b)
 
 static bool values_equal(CeraValue a, CeraValue b)
 {
+compare:; // loops on the last value, to not overflow the C stack
     bool a_seq = (a.tag == VAL_STRING || a.tag == VAL_LIST);
     bool b_seq = (b.tag == VAL_STRING || b.tag == VAL_LIST);
 
@@ -419,7 +469,9 @@ static bool values_equal(CeraValue a, CeraValue b)
         if (x->adt_tag != y->adt_tag)
             return false;
 
-        return values_equal(x->payload, y->payload);
+        a = x->payload;
+        b = y->payload;
+        goto compare;
     }
 
     case VAL_TUPLE:
@@ -432,11 +484,13 @@ static bool values_equal(CeraValue a, CeraValue b)
         if (x->length != y->length)
             return false;
 
-        for (int i = 0; i < x->length; i++)
+        for (int i = 0; i < x->length - 1; i++)
             if (!values_equal(x->elements[i], y->elements[i]))
                 return false;
 
-        return true;
+        a = x->elements[x->length - 1];
+        b = y->elements[y->length - 1];
+        goto compare;
     }
 
     case VAL_ARRAY:
@@ -549,6 +603,12 @@ static void print_stack_trace(VM *vm)
     log_error("--- CeraVM Stack Trace ---");
     for (int i = vm->frame_count - 1; i >= 0; i--)
     {
+        if (vm->frame_count - i > 50)
+        {
+            log_error("  ... %d more frames", i + 1);
+            break;
+        }
+
         CallFrame *frame = &vm->frames[i];
         CompiledFunction *func = get_function(vm->active_module, frame->function_index);
 
@@ -717,6 +777,13 @@ int runVM(VM *vm)
             break;
         }
 
+        case OP_CLOSE_UPVALUES:
+        {
+            uint8_t slot = READ_BYTE();
+            close_upvalues(vm, frame->slots + slot);
+            break;
+        }
+
         case OP_LOAD_UPVALUE:
         {
             uint8_t slot = READ_BYTE();
@@ -736,9 +803,31 @@ int runVM(VM *vm)
             BINARY_NUM_OP(*);
             break;
         case OP_DIV:
+            if (PEEK(0).tag == VAL_INT && PEEK(0).as.int_val == 0)
+                RUNTIME_ERROR(vm, "Division by zero");
+            if (PEEK(0).tag == VAL_INT && PEEK(0).as.int_val == -1) // INT64_MIN / -1 traps
+            {
+                pop(vm);
+                PEEK(0).as.int_val = (int64_t)(0 - (uint64_t)PEEK(0).as.int_val);
+                break;
+            }
             BINARY_NUM_OP(/);
             break;
         case OP_MOD:
+            if (PEEK(0).tag == VAL_FLOAT)
+            {
+                CeraValue b = pop(vm);
+                PEEK(0).as.float_val = fmod(PEEK(0).as.float_val, b.as.float_val);
+                break;
+            }
+            if (PEEK(0).as.int_val == 0)
+                RUNTIME_ERROR(vm, "Division by zero");
+            if (PEEK(0).as.int_val == -1)
+            {
+                pop(vm);
+                PEEK(0).as.int_val = 0;
+                break;
+            }
             BINARY_INT_OP(%);
             break;
 
@@ -768,7 +857,7 @@ int runVM(VM *vm)
         {
             CeraValue a = pop(vm);
             if (a.tag == VAL_INT)
-                a.as.int_val = -a.as.int_val;
+                a.as.int_val = (int64_t)(0 - (uint64_t)a.as.int_val);
             else if (a.tag == VAL_FLOAT)
                 a.as.float_val = -a.as.float_val;
             else
@@ -977,10 +1066,7 @@ int runVM(VM *vm)
             }
 
             if (arg_count != func->arity)
-            {
-                log_error("Expected %d arguments but got %d", func->arity, arg_count);
-                return 1;
-            }
+                arg_count = adapt_arguments(vm, arg_count, func->arity);
 
             close_upvalues(vm, frame->slots);
 
@@ -1039,7 +1125,8 @@ int runVM(VM *vm)
                 else
                 {
                     closure->upvalues[i] = frame->closure->upvalues[index];
-                    closure->upvalues[i]->header.ref_count++;
+                    if (!closure->upvalues[i]->header.is_pinned)
+                        closure->upvalues[i]->header.ref_count++;
                 }
             }
 
@@ -1095,10 +1182,7 @@ int runVM(VM *vm)
             }
 
             if (arg_count != func->arity)
-            {
-                log_error("Expected %d arguments but got %d", func->arity, arg_count);
-                return 1;
-            }
+                arg_count = adapt_arguments(vm, arg_count, func->arity);
 
             close_upvalues(vm, frame->slots);
 
@@ -1158,10 +1242,7 @@ int runVM(VM *vm)
             }
 
             if (arg_count != func->arity)
-            {
-                log_error("Expected %d arguments but got %d", func->arity, arg_count);
-                return 1;
-            }
+                arg_count = adapt_arguments(vm, arg_count, func->arity);
 
             close_upvalues(vm, frame->slots);
 
@@ -1280,16 +1361,18 @@ int runVM(VM *vm)
             if (head.tag == VAL_CHAR && (tail.tag == VAL_STRING || (tail.tag == VAL_LIST && tail.as.obj == NULL)))
             {
                 uint32_t tail_len = (tail.tag == VAL_STRING) ? ((ObjString *)tail.as.obj)->length : 0;
-                uint32_t new_len = tail_len + 1;
+                char head_bytes[4];
+                uint32_t head_len = utf8_encode(head.as.int_val, head_bytes);
+                uint32_t new_len = tail_len + head_len;
 
                 ObjString *new_str = (ObjString *)allocateObject(sizeof(ObjString), VAL_STRING);
                 new_str->length = new_len;
                 new_str->chars = malloc(new_len + 1);
 
-                new_str->chars[0] = (char)head.as.int_val; // Insert the prepended char
+                memcpy(new_str->chars, head_bytes, head_len); // Insert the prepended char
                 if (tail_len > 0)
                 {
-                    memcpy(new_str->chars + 1, ((ObjString *)tail.as.obj)->chars, tail_len);
+                    memcpy(new_str->chars + head_len, ((ObjString *)tail.as.obj)->chars, tail_len);
                 }
                 new_str->chars[new_len] = '\0';
 
@@ -1390,18 +1473,13 @@ int runVM(VM *vm)
             {
                 ObjString *str = (ObjString *)val.as.obj;
 
+                uint32_t head_len;
                 CeraValue head;
                 head.tag = VAL_CHAR;
-                head.as.int_val = (uint32_t)str->chars[0]; // Slice the first character
-
-                uint32_t new_len = str->length - 1;
-                ObjString *tail_str = (ObjString *)allocateObject(sizeof(ObjString), VAL_STRING);
-                tail_str->length = new_len;
-                tail_str->chars = malloc(new_len + 1);
+                head.as.int_val = utf8_decode(str->chars, str->length, &head_len); // Slice the first character
 
                 // Copy the remaining substring
-                memcpy(tail_str->chars, str->chars + 1, new_len);
-                tail_str->chars[new_len] = '\0';
+                ObjString *tail_str = newStringOfLength(str->chars + head_len, str->length - head_len);
 
                 CeraValue tail;
                 tail.tag = VAL_STRING;
@@ -1497,6 +1575,7 @@ int runVM(VM *vm)
             uint8_t arg_count = READ_BYTE();
             uint16_t lib_idx = READ_SHORT();
             uint16_t func_idx = READ_SHORT();
+            uint8_t return_tag = READ_BYTE();
 
             CeraValue lib_val = active_function->constants[lib_idx];
             CeraValue func_val = active_function->constants[func_idx];
@@ -1506,15 +1585,10 @@ int runVM(VM *vm)
 
             char full_lib_name[256];
 
-#if defined(_WIN32) || defined(_WIN64)
-            snprintf(full_lib_name, sizeof(full_lib_name), "%s.dll", lib_str->chars);
-#elif defined(__linux__)
-            snprintf(full_lib_name, sizeof(full_lib_name), "%s.so", lib_str->chars);
-#elif defined(__APPLE__)
-            snprintf(full_lib_name, sizeof(full_lib_name), "%s.dylib", lib_str->chars);
-#else
-            snprintf(full_lib_name, sizeof(full_lib_name), "%s", lib_str->chars);
-#endif
+            // extension is optional
+            char *ext = strrchr(lib_str->chars, '.');
+            bool has_extension = (ext && strcmp(ext, LIB_EXTENSION) == 0) || strstr(lib_str->chars, LIB_EXTENSION ".");
+            snprintf(full_lib_name, sizeof(full_lib_name), "%s%s", lib_str->chars, has_extension ? "" : LIB_EXTENSION);
 
             void *handle = dlopen(full_lib_name, RTLD_NOW | RTLD_GLOBAL);
             if (!handle)
@@ -1555,7 +1629,7 @@ int runVM(VM *vm)
 
                 if (val.tag == VAL_STRING || val.tag == VAL_LIST)
                 {
-                    char *c_str = flatten_char_list(val);
+                    char *c_str = flatten_char_list(val, NULL);
                     arg_data[i].p = c_str;
                     arg_types[i] = &ffi_type_pointer;
                     arg_values[i] = &arg_data[i].p;
@@ -1597,18 +1671,34 @@ int runVM(VM *vm)
                 }
             }
 
-            for (int i = 0; i < arg_count; i++)
-                release(pop(vm));
+            ffi_type *return_type = &ffi_type_sint64;
+            if (return_tag == VAL_FLOAT) return_type = &ffi_type_double;
+            else if (return_tag == VAL_BOOL) return_type = &ffi_type_uint8;
+            else if (return_tag == VAL_CHAR) return_type = &ffi_type_uint32;
+            else if (return_tag == VAL_UNIT) return_type = &ffi_type_void;
+            else if (return_tag == VAL_STRING) return_type = &ffi_type_pointer;
 
             ffi_cif cif;
 
-            if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, arg_count, &ffi_type_sint64, arg_types) != FFI_OK)
+            if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, arg_count, return_type, arg_types) != FFI_OK)
             {
                 RUNTIME_ERROR(vm, "FFI Fatal: ffi_prep_cif failed to initialize Call Interface Foundation.");
             }
 
-            uint64_t result = 0;
+            union ffi_data result = {0};
             ffi_call(&cif, FFI_FN(func_ptr), &result, arg_values);
+
+            CeraValue res_val;
+            res_val.tag = return_tag;
+            if (return_tag == VAL_FLOAT) res_val.as.float_val = result.d;
+            else if (return_tag == VAL_BOOL) res_val.as.int_val = (uint8_t)result.i != 0;
+            else if (return_tag == VAL_CHAR) res_val.as.int_val = (uint32_t)result.i;
+            else if (return_tag == VAL_UNIT) res_val.as.int_val = 0;
+            else if (return_tag == VAL_STRING) res_val.as.obj = (Obj *)newString(result.p != NULL ? result.p : "");
+            else res_val.as.int_val = (int64_t)result.i;
+
+            for (int i = 0; i < arg_count; i++)
+                release(pop(vm));
 
             for (int i = 0; i < alloc_count; i++)
                 free(allocs_to_free[i]);
@@ -1619,9 +1709,6 @@ int runVM(VM *vm)
                 free(arg_data);
             }
 
-            CeraValue res_val;
-            res_val.tag = VAL_INT;
-            res_val.as.int_val = result;
             push(vm, res_val);
 
             break;

@@ -5,8 +5,9 @@
 #include "memory.h"
 #include <pthread.h>
 
-#define FRAMES_MAX 256
-#define STACK_MAX (FRAMES_MAX * 255) 
+#define FRAMES_MAX 262144
+#define STACK_MAX (FRAMES_MAX * 8) 
+#define STACK_RESERVE 262144 // always free when a function starts
 
 typedef struct {
     ObjClosure* closure;     
@@ -25,6 +26,7 @@ typedef struct {
     CeraValue* result_tail;
 
     ThreadArena* arena_ptr;
+    uint16_t thread_depth;
 } WorkerState;
 
 typedef struct {
@@ -36,6 +38,7 @@ typedef struct {
     
     Module* active_module;
     ObjUpvalue* open_upvalues; // Head of the open upvalue linked list
+    uint16_t thread_depth; // 0 for the main thread
 } VM;
 
 static inline void push(VM *vm, CeraValue value) {
@@ -48,7 +51,8 @@ static inline CeraValue pop(VM *vm) {
     return *vm->stack_top;
 }
 
-char* flatten_char_list(CeraValue val);
+char* flatten_char_list(CeraValue val, uint32_t* length);
+int call_function(VM* vm, ObjClosure* closure, uint8_t arg_count);
 
 void initVM(VM* vm, Module* module, int argc, char** argv);
 void freeVM(VM* vm);
@@ -75,6 +79,7 @@ typedef enum {
     OP_LOAD_UPVALUE = 0x12,  
     OP_LOAD_FUNCTION = 0x13, 
     OP_LOAD_FUNCTION_LONG = 0x14,
+    OP_CLOSE_UPVALUES = 0x15,
 
     // --- Mathematical ALU (0x20 - 0x2F) ---
     OP_ADD = 0x20,

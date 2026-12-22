@@ -70,7 +70,8 @@ inline def log10(x: float) : float = { log(10.0, x); }
 inline def log2(x: float) : float = { log(2.0, x); }
 
 def powInt(base: float, exp: int) : float = {
-    if (exp <= 0) { 1.0; } 
+    if (exp == 0) { 1.0; } 
+    else if (exp < 0) { 1.0 / powInt(base, -exp); }
     else { base * powInt(base, exp - 1); }
 }
 
@@ -118,22 +119,24 @@ inline def tan(x: float) : float = { sin(x) / cos(x); }
 inline def sinh(x: float) : float = { (pow(e, x) - pow(e, -x)) / 2.0 }
 inline def cosh(x: float) : float = { (pow(e, x) + pow(e, -x)) / 2.0 }
 inline def tanh(x : float) : float = {
-    var ex = pow(e, x);
-    var emx = pow(e, -x);
-    (ex - emx) / (ex + emx);
+    1.0 - (2.0 / (pow(e, 2.0 * x) + 1.0));
 }
 
-inline def asinh(x: float) : float = { ln(x + sqrt((x * x) + 1.0)); }
+inline def asinh(x: float) : float = {
+    var res = ln(abs(x) + sqrt((x * x) + 1.0));
+    x >= 0.0 ? res : -res;
+}
 inline def acosh(x: float) : float = { ln(x + sqrt((x * x) - 1.0)); }
 inline def atanh(x: float) : float = { 0.5 * ln((1.0 + x) / (1.0 - x)); }
 
 def atan(x: float) : float = {
     if (x > 1.0) {
-        (pi / 2.0) - atanTaylor(1.0 / x, 0, 15);
+        (pi / 2.0) - atan(1.0 / x);
     } else if (x < -1.0) {
-        -(pi / 2.0) - atanTaylor(1.0 / x, 0, 15);
+        -(pi / 2.0) - atan(1.0 / x);
     } else {
-        atanTaylor(x, 0, 15);
+        // half the angle, slow to converge near 1
+        2.0 * atanTaylor(x / (1.0 + sqrt(1.0 + (x * x))), 0, 15);
     }
 }
 inline def asin(x: float) : float = { atan(x / sqrt(1.0 - (x * x))); }
@@ -146,7 +149,7 @@ def gcd(a: int, b: int) : int = {
 }
 
 inline def lcm(a: int, b: int) : int = {
-    (a == 0 || b == 0) ? 0 : absInt(a * b) / gcd(a, b);
+    (a == 0 || b == 0) ? 0 : absInt(a / gcd(a, b) * b);
 }
 
 // --- Statistics ---

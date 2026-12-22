@@ -112,6 +112,20 @@ public partial class Analyzer
         return Replace(type, subs);
     }
 
+    private ITypeAST InstantiateFree(ITypeAST type, Dictionary<int, TypeVar> fresh)
+    {
+        // so an untyped global (e.g. []) works with any type
+        return ApplySubstitutions(type) switch
+        {
+            TypeVar tv => fresh.TryGetValue(tv.Id, out var seen) ? seen : fresh[tv.Id] = GenerateTypeVariable(),
+            ListType l => new ListType(InstantiateFree(l.InnerType, fresh)),
+            ArrType a => new ArrType(InstantiateFree(a.InnerType, fresh)),
+            TupleType t => new TupleType([.. t.Types.Select(t => InstantiateFree(t, fresh))]),
+            GenericType g => new GenericType(g.BaseName, [.. g.TypeArguments.Select(t => InstantiateFree(t, fresh))]),
+            var other => other
+        };
+    }
+
     // --- Other typing tools ---
 
     private ITypeAST Replace(ITypeAST currentType, Dictionary<string, ITypeAST> mapping)
@@ -150,20 +164,28 @@ public partial class Analyzer
         return validGenerics;
     }
 
+    private TypeSymbol? FindType(Token name)
+    {
+        return currentEnv!.ResolveType($"_hidden_{name.File ?? "unknown"}_{name.Lexeme}") ?? currentEnv.ResolveType(name.Lexeme);
+    }
+
+    private void CheckGenericCount(TypeSymbol type, int count, Token name)
+    {
+        if (type.GenericParams.Count != count)
+            FatalError($"Type '{name.Lexeme}' expects {type.GenericParams.Count} generic argument(s), got {count}", name);
+    }
+
     private void ValidateTypeExists(ITypeAST typeNode, HashSet<string> validGenerics)
     {
         switch (typeNode)
         {
             case BaseType b:
                 string name = b.TypeName.Lexeme;
-                string mangledName = $"_hidden_{b.TypeName.File ?? "unknown"}_{name}";
-                
-                if (!validGenerics.Contains(name) && 
-                    currentEnv!.Resolve(mangledName) is not TypeSymbol && 
-                    currentEnv!.Resolve(name) is not TypeSymbol)
-                {
-                    FatalError($"Semantic Error: Undefined type '{name}'", b.TypeName);
-                }
+                if (validGenerics.Contains(name)) break;
+
+                var bType = FindType(b.TypeName);
+                if (bType == null) FatalError($"Semantic Error: Undefined type '{name}'", b.TypeName);
+                CheckGenericCount(bType, 0, b.TypeName);
                 break;
             case ListType l:
                 ValidateTypeExists(l.InnerType, validGenerics);
@@ -181,8 +203,9 @@ public partial class Analyzer
                 break;
             case GenericType gt:
                 string baseName = gt.BaseName.Lexeme;
-                if (currentEnv!.Resolve(baseName) is not TypeSymbol && currentEnv!.Resolve($"_hidden_{gt.BaseName.File ?? "unknown"}_{baseName}") is not TypeSymbol)
-                    FatalError($"Undefined generic base type '{baseName}'", gt.BaseName);
+                var gType = FindType(gt.BaseName);
+                if (gType == null) FatalError($"Undefined generic base type '{baseName}'", gt.BaseName);
+                CheckGenericCount(gType, gt.TypeArguments.Count, gt.BaseName);
                 foreach (var typeArg in gt.TypeArguments)
                     ValidateTypeExists(typeArg, validGenerics);
                 break;

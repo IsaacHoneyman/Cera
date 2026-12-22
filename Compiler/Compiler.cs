@@ -81,13 +81,14 @@ public class Compiler
     {
         bool[] diagArgs = new bool[6];
         diagArgs[1] = args.Contains("--verbose") || args.Contains("-v");
-        diagArgs[2] = args.Contains("--tokens") || args.Contains("-t");
-        diagArgs[3] = args.Contains("--ast") || args.Contains("-a");
-        diagArgs[4] = args.Contains("--analyzer") || args.Contains("-s");
-        diagArgs[5] = args.Contains("--emitter") || args.Contains("-e");
 
-        diagArgs[0] = args.Contains("--dump") || args.Contains("-d")
-            || diagArgs[2] || diagArgs[3] || diagArgs[4] || diagArgs[5];
+        bool dumpAll = args.Contains("--dump") || args.Contains("-d");
+        diagArgs[2] = dumpAll || args.Contains("--tokens") || args.Contains("-t");
+        diagArgs[3] = dumpAll || args.Contains("--ast") || args.Contains("-a");
+        diagArgs[4] = dumpAll || args.Contains("--analyzer") || args.Contains("-s");
+        diagArgs[5] = dumpAll || args.Contains("--emitter") || args.Contains("-e");
+
+        diagArgs[0] = diagArgs[2] || diagArgs[3] || diagArgs[4] || diagArgs[5];
 
         return diagArgs;
     }
@@ -101,7 +102,7 @@ public class Compiler
         if (string.IsNullOrWhiteSpace(filePath))
         {
             diag.LogError("No file path specified. Usage: compiler 'filepath' [flags]");
-            return;
+            Environment.Exit(1);
         }
 
         Directory.CreateDirectory("Out/Dump");

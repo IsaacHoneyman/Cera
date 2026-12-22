@@ -52,6 +52,7 @@ public class Diagnostics
     {
         Console.ForegroundColor = ConsoleColor.White;
         if (!hide) Console.WriteLine(message);
+        Console.ResetColor();
         if (dumpToFile) sb.Append($"{message}\n");
     }
 
@@ -65,7 +66,7 @@ public class Diagnostics
     {
         Console.ForegroundColor = ConsoleColor.Yellow;
         Console.WriteLine("[Warning] " + warning);
-        Console.ForegroundColor = ConsoleColor.White;
+        Console.ResetColor();
         if (dumpToFile) sb.Append($"[Warning] {warning}\n");
     }
 
@@ -73,7 +74,7 @@ public class Diagnostics
     {
         Console.ForegroundColor = ConsoleColor.Red;
         Console.WriteLine("[Error] " + error);
-        Console.ForegroundColor = ConsoleColor.White;
+        Console.ResetColor();
         if (dumpToFile) sb.Append($"[Error] {error}\n");
     }
 
@@ -128,6 +129,7 @@ public class Diagnostics
             FuncDeclNode func => func.Identifier,
             TypeDeclNode typeDecl => typeDecl.Identifier,
             ConDeclNode conDecl => conDecl.ConstructorName,
+            ExternDeclNode ext => ext.Identifier,
             ParamNode param => param.Identifier,
 
             // --- Existing Cases ---
@@ -148,7 +150,11 @@ public class Diagnostics
             IdPattern ip => ip.Identifier,
             ConPattern cp => cp.ConstructorName,
             ConsPattern cp => cp.Operator,
-            
+            TuplePattern tp => tp.Operator,
+            ListPattern lp => lp.Operator,
+            ArrPattern ap => ap.Operator,
+            TernaryExpr tern => tern.Operator,
+
             _ => null
         };
     }
@@ -212,6 +218,7 @@ public class Diagnostics
                          $"{childPad}Imports:\n" + (f.Imports.Count > 0 ? string.Join("", f.Imports.Select(i => DumpNode(i, indent + 2))) : $"{childPad}  (None)\n") +
                          $"{childPad}Top Variables:\n" + (f.TopVariables.Count > 0 ? string.Join("", f.TopVariables.Select(v => DumpNode(v, indent + 2))) : $"{childPad}  (None)\n") +
                          $"{childPad}Types:\n" + (f.Types.Count > 0 ? string.Join("", f.Types.Select(t => DumpNode(t, indent + 2))) : $"{childPad}  (None)\n") +
+                         $"{childPad}Externs:\n" + (f.ExternFunctions.Count > 0 ? string.Join("", f.ExternFunctions.Select(e => DumpNode(e, indent + 2))) : $"{childPad}  (None)\n") +
                          $"{childPad}Functions:\n" + (f.Functions.Count > 0 ? string.Join("", f.Functions.Select(fn => DumpNode(fn, indent + 2))) : $"{childPad}  (None)\n"),
 
             ImportNode i => $"{pad}Import: {i.PathLiteral.Lexeme} {(i.IsHidden ? "[hidden]" : "")}\n",
@@ -224,6 +231,10 @@ public class Diagnostics
                               $"{childPad}Parameters:\n" +
                               (f.Parameters.Count > 0 ? string.Join("", f.Parameters.Select(p => DumpNode(p, indent + 2))) : $"{childPad}  (None)\n") +
                               $"{childPad}Body:\n{DumpNode(f.Body, indent + 2)}",
+
+            ExternDeclNode e => $"{pad}Extern {(e.IsHidden ? "[hidden]" : "")}: {e.Identifier.Lexeme} -> {TypeString(e.ReturnType)} from {e.PathLiteral.Lexeme}\n" +
+                                $"{childPad}Parameters:\n" +
+                                (e.Parameters.Count > 0 ? string.Join("", e.Parameters.Select(p => DumpNode(p, indent + 2))) : $"{childPad}  (None)\n"),
 
             TypeDeclNode d => $"{pad}Type (ADT) {(d.IsHidden ? "[hidden]" : "")}: {d.Identifier.Lexeme}\n" +
                               (d.GenericTypeParams != null ? $"{childPad}Generics: <{string.Join(", ", d.GenericTypeParams.Identifiers.Select(id => id.Lexeme))}>\n" : "") +
@@ -376,6 +387,11 @@ public class Diagnostics
                             $"{pad}  Generics  : [{(f.GenericParams.Count > 0 ? string.Join(", ", f.GenericParams.Select(g => g.Lexeme)) : "None")}]\n" +
                             $"{pad}  Intrinsic : {f.NativeId != null}\n",
 
+            ExternSymbol e => $"{pad}Extern: {e.DeclToken.Lexeme}\n" +
+                              $"{pad}  Signature : {typeStr}\n" +
+                              $"{pad}  Arity     : {e.Arity}\n" +
+                              $"{pad}  Library   : {e.LibraryPath}\n",
+
             TypeSymbol t => $"{pad}Type (ADT): {t.DeclToken.Lexeme}\n" +
                             $"{pad}  Signature : {typeStr}\n" +
                             $"{pad}  Generics  : [{(t.GenericParams.Count > 0 ? string.Join(", ", t.GenericParams.Select(g => g.Lexeme)) : "None")}]\n",
@@ -415,7 +431,7 @@ public class Diagnostics
                     var c = func.Body.Constants[i];
                     string valStr = c.Tag switch {
                         Backend.CeraValue.ValueTag.Int => c.IntValue.ToString(),
-                        Backend.CeraValue.ValueTag.Float => c.FloatValue.ToString(),
+                        Backend.CeraValue.ValueTag.Float => c.FloatValue.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         Backend.CeraValue.ValueTag.Bool => c.IntValue == 1 ? "true" : "false",
                         Backend.CeraValue.ValueTag.Char => $"'{char.ConvertFromUtf32((int)c.IntValue)}'",
                         Backend.CeraValue.ValueTag.Unit => "()",
@@ -450,6 +466,10 @@ public class Diagnostics
         var code = chunk.Code;
         var lines = chunk.Lines;
         
+        ushort ReadShort(int at) => (ushort)(code[at] | (code[at + 1] << 8));
+        // Jump targets are relative to the IP *after* the jump instruction is read
+        string JumpTarget(int at) => $"{ReadShort(at)} (to {at + 2 + ReadShort(at):D4})";
+
         // Both strings are exactly 4 characters wide to guarantee a perfect vertical column
         string lineStr = (offset > 0 && lines[offset] == lines[offset - 1]) 
             ? "   |" 
@@ -475,28 +495,60 @@ public class Diagnostics
             case Backend.OpCode.ALLOC_CON:
             case Backend.OpCode.ALLOC_TUPLE:
             case Backend.OpCode.ALLOC_ARRAY:
+            case Backend.OpCode.CLOSE_UPVALUES:
+                Log($"{prefix} {(op == Backend.OpCode.PUSH_BYTE ? (sbyte)code[offset + 1] : code[offset + 1])}", true);
+                return offset + 2;
+
+            // --- Pattern Tests (operand, then jump offset) ---
             case Backend.OpCode.JUMP_IF_NOT_TAG:
-                byte expectedTag = code[offset + 1];
-                int jumpOffset0 = (code[offset + 2] << 8) | code[offset + 3];
-                Log($"{prefix} Tag: {expectedTag:X2} -> Jump: {jumpOffset0}", true);
-                return offset + 4; 
+                Log($"{prefix} Tag: {code[offset + 1]:X2} {JumpTarget(offset + 2)}", true);
+                return offset + 4;
+
+            case Backend.OpCode.JUMP_IF_NOT_ARRAY_LENGTH:
+                Log($"{prefix} Length: {ReadShort(offset + 1)} {JumpTarget(offset + 3)}", true);
+                return offset + 5;
+
+            case Backend.OpCode.JUMP_IF_LOCAL_NOT_EQ_CONST:
+                Log($"{prefix} Local: {code[offset + 1]}, Const: {code[offset + 2]} {JumpTarget(offset + 3)}", true);
+                return offset + 5;
 
             // --- 2-Byte Operand Instructions (Little-Endian) ---
             case Backend.OpCode.LOAD_CONST_LONG:
             case Backend.OpCode.LOAD_FUNCTION_LONG:
             case Backend.OpCode.ALLOC_ARRAY_LONG:
-                ushort longOperand = (ushort)(code[offset + 1] | (code[offset + 2] << 8));
-                Log($"{prefix} {longOperand}", true);
+                Log($"{prefix} {ReadShort(offset + 1)}", true);
                 return offset + 3;
 
-            // --- 2-Byte Offset Instructions (Big-Endian from Chunk.PatchJump) ---
+            // --- 2-Byte Offset Instructions (Little-Endian from Chunk.PatchJump) ---
             case Backend.OpCode.JUMP:
             case Backend.OpCode.JUMP_IF_FALSE:
             case Backend.OpCode.JUMP_IF_TRUE:
-                ushort jumpOffset = (ushort)((code[offset + 1] << 8) | code[offset + 2]);
-                // Jump targets are relative to the IP *after* the jump instruction is read
-                Log($"{prefix} {jumpOffset} (to {offset + 3 + jumpOffset:D4})", true);
+            case Backend.OpCode.JUMP_IF_FALSE_PEEK:
+            case Backend.OpCode.JUMP_IF_TRUE_PEEK:
+            case Backend.OpCode.JUMP_IF_FALSE_EQ:
+            case Backend.OpCode.JUMP_IF_FALSE_NEQ:
+            case Backend.OpCode.JUMP_IF_FALSE_LT:
+            case Backend.OpCode.JUMP_IF_FALSE_LTE:
+            case Backend.OpCode.JUMP_IF_FALSE_GT:
+            case Backend.OpCode.JUMP_IF_FALSE_GTE:
+            case Backend.OpCode.JUMP_IF_NOT_LIST_EMPTY:
+                Log($"{prefix} {JumpTarget(offset + 1)}", true);
                 return offset + 3;
+
+            // --- Static Calls (function index, then argument count) ---
+            case Backend.OpCode.CALL_GLOBAL:
+            case Backend.OpCode.TAIL_CALL_GLOBAL:
+                Log($"{prefix} fn: {code[offset + 1]}, args: {code[offset + 2]}", true);
+                return offset + 3;
+
+            case Backend.OpCode.CALL_GLOBAL_LONG:
+            case Backend.OpCode.TAIL_CALL_GLOBAL_LONG:
+                Log($"{prefix} fn: {ReadShort(offset + 1)}, args: {code[offset + 3]}", true);
+                return offset + 4;
+
+            case Backend.OpCode.CALL_FFI:
+                Log($"{prefix} args: {code[offset + 1]}, lib: {ReadShort(offset + 2)}, fn: {ReadShort(offset + 4)}, returns: {(Backend.CeraValue.ValueTag)code[offset + 6]}", true);
+                return offset + 7;
 
             // --- 4-Byte Operand Instructions (Little-Endian UTF-32) ---
             case Backend.OpCode.PUSH_CHAR:

@@ -23,7 +23,24 @@ void release(CeraValue value) {
     }
 }
 
+#define FREE_DEPTH_MAX 1000
+
+static _Thread_local int free_depth = 0;
+static _Thread_local Obj** pending_frees = NULL; // too deep to free recursively
+static _Thread_local int pending_count = 0;
+static _Thread_local int pending_capacity = 0;
+
 void freeObject(Obj* obj) {
+    if (free_depth == FREE_DEPTH_MAX) {
+        if (pending_count == pending_capacity) {
+            pending_capacity = (pending_capacity == 0) ? 64 : pending_capacity * 2;
+            pending_frees = realloc(pending_frees, sizeof(Obj*) * pending_capacity);
+        }
+        pending_frees[pending_count++] = obj;
+        return;
+    }
+    free_depth++;
+
     log_detail("Freeing heap object (Type: %d)", obj->type); 
     switch (obj -> type) {
         case VAL_STRING: {
@@ -58,6 +75,7 @@ void freeObject(Obj* obj) {
             ObjClosure* closure = (ObjClosure*)obj;
             for (int i = 0; i < closure -> upvalue_count; i++) {
                 ObjUpvalue* upvalue = closure->upvalues[i];                
+                if (upvalue->header.is_pinned) continue;
                 upvalue->header.ref_count--;
                 
                 if (upvalue->header.ref_count == 0) {
@@ -70,6 +88,14 @@ void freeObject(Obj* obj) {
             break;
         }
     }
+
+    if (free_depth == 1 && pending_capacity > 0) {
+        while (pending_count > 0) freeObject(pending_frees[--pending_count]);
+        free(pending_frees);
+        pending_frees = NULL;
+        pending_capacity = 0;
+    }
+    free_depth--;
 }
 
 Obj* allocateObject(size_t size, uint8_t type) {
@@ -91,6 +117,10 @@ Obj* allocateObject(size_t size, uint8_t type) {
         in_arena = 1; 
     } else {
         obj = (Obj*)malloc(size);
+        if (obj == NULL) {
+            log_error("Fatal: Out of memory!");
+            exit(1);
+        }
     }
     
     obj->type = type;
@@ -121,13 +151,65 @@ ObjClosure* newClosure(int function_index, uint8_t arity, uint8_t upvalue_count)
 }
 
 ObjString* newString(const char* text) {
+    return newStringOfLength(text, strlen(text));
+}
+
+ObjString* newStringOfLength(const char* text, uint32_t length) {
     ObjString* string = (ObjString*)allocateObject(sizeof(ObjString), VAL_STRING);
     
-    string->length = strlen(text);
-    string->chars = malloc(string->length + 1); // +1 for the null terminator
-    strcpy(string->chars, text);
+    string->length = length;
+    string->chars = malloc(length + 1); // +1 for the null terminator
+    memcpy(string->chars, text, length);
+    string->chars[length] = '\0';
     
     return string;
+}
+
+// Invalid bytes decode to 0xDC00 + byte, and encode back to the same byte
+#define RAW_BYTE_BASE 0xDC00
+
+uint32_t utf8_decode(const char* text, uint32_t length, uint32_t* size) {
+    const uint8_t* bytes = (const uint8_t*)text;
+    *size = 1;
+    if (bytes[0] < 0x80) return bytes[0];
+
+    uint32_t count = (bytes[0] >= 0xF0) ? 4 : (bytes[0] >= 0xE0) ? 3 : 2;
+    static const uint32_t smallest[] = {0, 0, 0x80, 0x800, 0x10000};
+    if (bytes[0] < 0xC0 || bytes[0] > 0xF7 || count > length) return RAW_BYTE_BASE + bytes[0];
+
+    uint32_t code_point = bytes[0] & (0x7F >> count);
+    for (uint32_t i = 1; i < count; i++) {
+        if ((bytes[i] & 0xC0) != 0x80) return RAW_BYTE_BASE + bytes[0];
+        code_point = (code_point << 6) | (bytes[i] & 0x3F);
+    }
+
+    if (code_point < smallest[count] || code_point > 0x10FFFF || (code_point >= 0xD800 && code_point <= 0xDFFF))
+        return RAW_BYTE_BASE + bytes[0];
+
+    *size = count;
+    return code_point;
+}
+
+uint32_t utf8_encode(int64_t code_point, char* buffer) {
+    if (code_point >= RAW_BYTE_BASE + 0x80 && code_point <= RAW_BYTE_BASE + 0xFF) {
+        buffer[0] = (char)(code_point - RAW_BYTE_BASE);
+        return 1;
+    }
+    if (code_point < 0 || code_point > 0x10FFFF || (code_point >= 0xD800 && code_point <= 0xDFFF))
+        code_point = 0xFFFD; // invalid
+
+    if (code_point < 0x80) {
+        buffer[0] = (char)code_point;
+        return 1;
+    }
+
+    uint32_t count = (code_point < 0x800) ? 2 : (code_point < 0x10000) ? 3 : 4;
+    for (uint32_t i = count - 1; i > 0; i--) {
+        buffer[i] = (char)(0x80 | (code_point & 0x3F));
+        code_point >>= 6;
+    }
+    buffer[0] = (char)((0xF00 >> count) | code_point);
+    return count;
 }
 
 ObjArray* newArray(int length) {

@@ -106,8 +106,7 @@ public partial class Parser
         Consume(TokenType.Equal, "Expected '=' in top-level variable declaration");
         var init = ParseExpression();
 
-        if (init is not LiteralExpr && init is not ListLitExpr && 
-            init is not ArrLitExpr && init is not TupleLitExpr)
+        if (!IsLiteral(init))
         {
             FatalError("Top-level variable declarations must be initialized strictly with a literal value", Peek());
         }
@@ -154,7 +153,7 @@ public partial class Parser
         do generics.Add(Consume(TokenType.Identifier, "Expected generic type identifier"));
         while (Match(TokenType.Comma));
 
-        Consume(TokenType.Greater, "Expected '>'");
+        ConsumeGenericClose();
 
         return new GenericDeclNode(generics);
     }
@@ -169,7 +168,7 @@ public partial class Parser
         {
             var init = ParseExpression();
 
-            if (init is not LiteralExpr && init is not ListLitExpr && init is not ArrLitExpr && init is not TupleLitExpr)
+            if (!IsLiteral(init))
             {
                 FatalError("Default values must be a literal value", Peek());
             }
@@ -177,6 +176,21 @@ public partial class Parser
         }
 
         return new ParamNode(id, type, null);
+    }
+
+    private static bool IsLiteral(IExprAST expr)
+    {
+        return expr switch
+        {
+            LiteralExpr => true,
+            UnaryExpr un => un.Operator.Tag == TokenType.Minus && 
+                un.Right is LiteralExpr { Value.Tag: TokenType.IntLiteral or TokenType.FloatLiteral },
+            ListLitExpr list => list.Elements.All(IsLiteral),
+            ArrLitExpr arr => arr.Elements.All(IsLiteral),
+            TupleLitExpr tup => tup.Elements.All(IsLiteral),
+            ConExpr con => con.Payloads.All(IsLiteral),
+            _ => false
+        };
     }
 
     private TypeDeclNode ParseTypeDecl(bool isHidden)
@@ -540,18 +554,24 @@ public partial class Parser
         do types.Add(ParseType());
         while (Match(TokenType.Comma));
 
-        // id<id<x>> fix
+        ConsumeGenericClose();
+
+        return new GenericType(id, types);
+    }
+
+    private void ConsumeGenericClose()
+    {
+        // id<id<x>> and id<x>= fix
         var end = Peek();
-        if (end.Tag == TokenType.RShift)
+        if (end.Tag == TokenType.RShift || end.Tag == TokenType.GreaterEqual)
         {
             Advance();
-            tokens.Insert(position, new Token(TokenType.Greater, ">", end.Line, end.Column, end.File));
+            if (end.Tag == TokenType.RShift) tokens.Insert(position, new Token(TokenType.Greater, ">", end.Line, end.Column, end.File));
+            else tokens.Insert(position, new Token(TokenType.Equal, "=", end.Line, end.Column, end.File));
             tokens.Insert(position, new Token(TokenType.Greater, ">", end.Line, end.Column, end.File));
         }
 
         Consume(TokenType.Greater, "Expected '>'");
-
-        return new GenericType(id, types);
     }
 
     private ITypeAST ParseTupleOrWrappedType()
@@ -611,7 +631,7 @@ public partial class Parser
     {
         var lPar = Consume(TokenType.LPar, "Expected '('");
         if (Match(TokenType.RPar))
-            return new LiteralPattern(new(TokenType.LPar, "()", lPar.Line, lPar.Column, lPar.File));
+            return new LiteralPattern(new(TokenType.Unit, "()", lPar.Line, lPar.Column, lPar.File));
 
         var patternA = ParsePattern();
         if (Match(TokenType.ColonColon))

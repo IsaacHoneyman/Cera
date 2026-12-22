@@ -173,8 +173,6 @@ hidden inline def prodLhs(p: int) : nonTerminal = {
     }
 }
 
-
-
 // --- Tables ---
 //   num, +, -, ^, cos, !, EOF
 

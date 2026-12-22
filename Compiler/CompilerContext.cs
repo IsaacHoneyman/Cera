@@ -19,11 +19,15 @@ public class CompilerContext(Diagnostics diag)
         if (!File.Exists(absPath)) 
             FatalError($"File '{absPath}' does not exist");
         
+        // same file name, so mangle with the full path
         var file = Path.GetFileNameWithoutExtension(absPath);
+        if (ParsedFiles.Keys.Any(path => Path.GetFileNameWithoutExtension(path) == file)) file = absPath;
+
         var content = File.ReadAllText(absPath);
 
         Lexer.Lexer lex = new(content, file, diag);
         var tokens = lex.Lex();
+        diag.TryTokenDump(tokens);
 
         Parser.Parser parser = new(tokens, diag);
         FileAST ast = parser.ParseFile(absPath);
@@ -31,7 +35,7 @@ public class CompilerContext(Diagnostics diag)
 
         foreach (var import in ast.Imports)
         {
-            string importName = import.PathLiteral.Lexeme.Trim('"');
+            string importName = import.PathLiteral.Lexeme[1..^1];
             string currentDir = Path.GetDirectoryName(absPath) ?? "";            
             string resolvedPath = ResolveFilePath(currentDir, importName);
             ParseRecursive(resolvedPath);

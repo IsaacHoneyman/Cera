@@ -44,8 +44,6 @@ public class Lexer(string content, string file, Diagnostics diag)
 
         switch (c)
         {
-            case '\0': return; // EOF
-
             // white space, consume
             case ' ': case '\r': case '\t': case '\n': break;
 
@@ -121,7 +119,7 @@ public class Lexer(string content, string file, Diagnostics diag)
             case '"': ConsumeStringLiteral(); break;
 
             default:
-                if (char.IsDigit(c)) ConsumeNumberLiteral();
+                if (char.IsAsciiDigit(c)) ConsumeNumberLiteral();
                 else if (char.IsAsciiLetter(c)) ConsumeWordLiteral();
                 else FatalError($"Invalid char '{c}' found");
                 break;
@@ -139,7 +137,7 @@ public class Lexer(string content, string file, Diagnostics diag)
         int start = index;
         bool isFloat = false;
 
-        while (char.IsDigit(Peek()) || (Peek() == '.' && char.IsDigit(PeekNext())))
+        while (char.IsAsciiDigit(Peek()) || (Peek() == '.' && char.IsAsciiDigit(PeekNext())))
         {
             if (Peek() == '.')
             {
@@ -178,14 +176,22 @@ public class Lexer(string content, string file, Diagnostics diag)
     {
         consumed = true;
 
+        Advance(); // opening '*'
+        int depth = 1;
+
         while (Peek() != '\0')
         {
             if (Peek() == '*' && PeekNext() == '/')
             {
                 Advance(); Advance();
-                return;
+                if (--depth == 0) return;
             }
-            Advance();
+            else if (Peek() == '/' && PeekNext() == '*')
+            {
+                Advance(); Advance();
+                depth++;
+            }
+            else Advance();
         }
 
         FatalError("Unterminated block comment");
@@ -198,12 +204,21 @@ public class Lexer(string content, string file, Diagnostics diag)
         int start = index;
         Advance();
 
+        // '\' is a plain backslash
+        bool isEscape = Peek() == '\\' && !(PeekNext() == '\'' && PeekNext(2) != '\'');
+        if (isEscape) { Advance(); Advance(); }
 
         while (Peek() != '\'' && Peek() != '\0' && Peek() != '\n') Advance();
         if (Peek() == '\'') Advance();
         else FatalError("Unterminated char literal");
 
-        Emit(TokenType.CharLiteral, content[start..index]);
+        string value = content[(start + 1)..(index - 1)];
+        if (isEscape) value = Unescape(value);
+
+        if (value.Length == 0 || value.Length != (char.IsSurrogatePair(value, 0) ? 2 : 1) || char.IsLowSurrogate(value[^1]) != char.IsHighSurrogate(value[0]))
+            FatalError("Char literal must contain exactly one character");
+
+        Emit(TokenType.CharLiteral, $"'{value}'");
     }
 
     private void ConsumeStringLiteral()
@@ -215,10 +230,7 @@ public class Lexer(string content, string file, Diagnostics diag)
 
         while (Peek() != '"' && Peek() != '\0' && Peek() != '\n')
         {
-            if (Peek() == '\\' && PeekNext() == '"')
-            {
-                Advance();
-            }
+            if (Peek() == '\\' && PeekNext() != '\n') Advance(); // skip escaped char
             Advance();
         }
 
@@ -228,10 +240,16 @@ public class Lexer(string content, string file, Diagnostics diag)
             FatalError("Unterminated string literal");
         }
 
-        Emit(TokenType.StringLiteral, Regex.Unescape(content[start..index]));
+        Emit(TokenType.StringLiteral, Unescape(content[start..index]));
     }
 
     // --- Helper Methods ---
+
+    private string Unescape(string text)
+    {
+        try { return Regex.Unescape(text); }
+        catch (ArgumentException) { FatalError("Invalid escape sequence"); return ""; }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Advance()
@@ -273,10 +291,10 @@ public class Lexer(string content, string file, Diagnostics diag)
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private char PeekNext()
+    private char PeekNext(int distance = 1)
     {
-        if (index + 1 >= content.Length) return '\0';
-        return content[index + 1];
+        if (index + distance >= content.Length) return '\0';
+        return content[index + distance];
     }
 
     [DoesNotReturn]

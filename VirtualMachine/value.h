@@ -22,8 +22,10 @@ typedef struct sObj {
     int ref_count;
     uint8_t type;
     uint8_t is_arena;
-    uint8_t is_pinned;
+    uint16_t is_pinned; // thread depth that pinned it, 0 if not
 } Obj;
+
+#define PINNED_FOREVER UINT16_MAX // module constants
 
 typedef struct {
     uint8_t tag;

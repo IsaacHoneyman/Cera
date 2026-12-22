@@ -1,4 +1,4 @@
-# Cera Functional Language - v1.2-0
+# Cera Functional Language - v1.2.1-0
 
 **By Isaac Honeyman**
 
@@ -20,13 +20,13 @@ Designed to merge mathematical purity with modern readability, Cera replaces tra
 The Cera toolchain is distributed as pre-compiled, self-contained binaries to ensure predictable deployment across diverse host operating systems.
 
 **For Linux:**
-1. Download and extract the `cera-v1.1-0-linux-x64.tar.gz` archive.
+1. Download and extract the `cera-v1.2.1-0-linux-x64.tar.gz` archive.
 2. Open your terminal in the extracted folder.
 3. Run the installation script: `./install.sh`.
 4. Restart your terminal (or source your `~/.bashrc`) to ensure the global `cera` command is loaded into your system path.
 
 **For Windows:**
-1. Download and extract the `cera-v1.1-0-win-x64.zip` archive.
+1. Download and extract the `cera-v1.2.1-0-win-x64.zip` archive.
 2. Open the extracted folder.
 3. Double-click the `install.bat` script to run it.
 4. Restart your Command Prompt or PowerShell to apply the new system PATH variables.
@@ -41,7 +41,7 @@ Create a new text file named `hello.cera` and add the required `entry` function:
 import "Math.cera";
 
 def entry(args: char list arr): int = {
-    out("Hello, Cera 1.1!");
+    out("Hello, Cera 1.2.1!");
     0;
 }
 ```
@@ -106,7 +106,7 @@ def sumTree(t: tree<int>) : int = {
 // Program Entry Point
 def entry(args: char list arr): int = {
     var myTree = Node(Node(Leaf, 5, Leaf), -10, Node(Leaf, 15, Leaf));
-    out("Tree sum: " :: intToChars(sumTree(myTree)));
+    out(concat("Tree sum: ", intToChars(sumTree(myTree))));
     0; 
 }
 ```

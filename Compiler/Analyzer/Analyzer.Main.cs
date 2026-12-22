@@ -13,7 +13,7 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
 
     public Environment? currentEnv = Environment.None();
     private Environment? currentExportEnv;
-    public readonly Dictionary<INodeAST, string> resolvedNames = [];
+    public readonly Dictionary<INodeAST, string> resolvedNames = new(ReferenceEqualityComparer.Instance);
 
     public (Dictionary<string, Environment>, Dictionary<INodeAST, string>) Analyze()
     {
@@ -48,7 +48,7 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
 
         foreach (var import in fileAst.Imports)
         {
-            string resolved = ResolveImportPath(path, import.PathLiteral.Lexeme.Trim('"'));
+            string resolved = ResolveImportPath(path, import.PathLiteral.Lexeme[1..^1]);
 
             if (!parsedFiles.TryGetValue(resolved, out FileAST? depAst))
                 FatalError($"Could not resolve import '{import.PathLiteral.Lexeme}'", import.PathLiteral);
@@ -105,9 +105,15 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
         if (ext.IsHidden) fName = $"_hidden_{ext.Identifier.File ?? "unknown"}_{fName}";
         resolvedNames[ext] = fName;
 
-        if (currentEnv!.Resolve(fName) != null) FatalError($"External function '{fName}' is already defined", ext.Identifier);
+        if (IsDefined(fName, ext.Identifier)) FatalError($"External function '{ext.Identifier.Lexeme}' is already defined", ext.Identifier);
 
         HashSet<string> emptyGens = [];
+
+        ValidateTypeExists(ext.ReturnType, emptyGens);
+        foreach (var param in ext.Parameters) ValidateTypeExists(param.DeclaredType, emptyGens);
+
+        if (ext.ReturnType is not BaseType { TypeName.Tag: not TokenType.Identifier } and not ListType { InnerType: BaseType { TypeName.Tag: TokenType.Char } })
+            FatalError($"External function '{ext.Identifier.Lexeme}' cannot return '{Diagnostics.TypeString(ext.ReturnType)}', only primitives and char list can cross the FFI boundary", ext.Identifier);
 
         if (!ext.IsHidden)
         {
@@ -116,12 +122,9 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
                 ValidatePublicVisibility(param.DeclaredType, param.Identifier, "a public extern signature", emptyGens);
         }
 
-        ValidateTypeExists(ext.ReturnType, emptyGens);
-
         List<ITypeAST> paramTypes = [];
         foreach (var param in ext.Parameters)
         {
-            ValidateTypeExists(param.DeclaredType, emptyGens);
             paramTypes.Add(param.DeclaredType);
 
             if (param.Initializer != null)
@@ -136,7 +139,7 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
         else if (paramTypes.Count == 1) fullSignature = new FuncType(paramTypes[0], ext.ReturnType);
         else fullSignature = new FuncType(new TupleType(paramTypes), ext.ReturnType);
 
-        string libPath = ext.PathLiteral.Lexeme.Trim('"');
+        string libPath = ext.PathLiteral.Lexeme[1..^1];
         var sym = new ExternSymbol(ext.Identifier, fullSignature, ext.Parameters.Count, ext.Parameters, libPath);
 
         if (ext.IsHidden) localEnv.Define(fName, sym);
@@ -150,8 +153,8 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
         if (varDecl.IsHidden) vName = $"_hidden_{varDecl.Identifier.File ?? "unknown"}_{vName}";
         resolvedNames[varDecl] = vName;
 
-        if (currentEnv!.Resolve(vName) != null)
-            FatalError($"Global variable '{vName}' is already defined", varDecl.Identifier);
+        if (IsDefined(vName, varDecl.Identifier))
+            FatalError($"Global variable '{varDecl.Identifier.Lexeme}' is already defined", varDecl.Identifier);
 
         ITypeAST initType = AnalyzeExpression(varDecl.Initializer);
 
@@ -165,8 +168,17 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
         if (!varDecl.IsHidden)
             ValidatePublicVisibility(ApplySubstitutions(initType), varDecl.Identifier, "a public global variable", []);
 
-        if (varDecl.IsHidden) localEnv.Define(vName, new VarSymbol(varDecl.Identifier, initType));
-        else exportEnv.Define(vName, new VarSymbol(varDecl.Identifier, initType));
+        if (varDecl.IsHidden) localEnv.Define(vName, new VarSymbol(varDecl.Identifier, initType, true));
+        else exportEnv.Define(vName, new VarSymbol(varDecl.Identifier, initType, true));
+    }
+
+    private bool IsDefined(string name, Token identifier)
+    {
+        if (currentEnv!.Resolve(name) != null) return true;
+
+        // hidden and public names in one file must differ
+        var other = currentEnv.Resolve(identifier.Lexeme) ?? currentEnv.Resolve($"_hidden_{identifier.File}_{identifier.Lexeme}");
+        return other?.DeclToken.File == identifier.File;
     }
 
     private void RegisterType(TypeDeclNode type, Environment exportEnv, Environment localEnv)
@@ -176,13 +188,14 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
 
         resolvedNames[type] = tName;
 
-        if (currentEnv!.Resolve(tName) != null) FatalError($"Type '{tName}' is already defined", type.Identifier);
+        if (IsDefined(tName, type.Identifier) || currentEnv!.ResolveType(type.Identifier.Lexeme) != null)
+            FatalError($"Type '{type.Identifier.Lexeme}' is already defined", type.Identifier);
 
         List<Token> gens = type.GenericTypeParams?.Identifiers ?? [];
         HashSet<string> seenGen = [];
 
         foreach (var gt in gens)
-            if (!seenGen.Add(gt.Lexeme)) FatalError($"Duplicate generic parameter '{gt.Lexeme}' in type {tName}", gt);
+            if (!seenGen.Add(gt.Lexeme)) FatalError($"Duplicate generic parameter '{gt.Lexeme}' in type '{type.Identifier.Lexeme}'", gt);
 
         ITypeAST selfType = gens.Count > 0
             ? new GenericType(type.Identifier, gens.Select(g => (ITypeAST)new BaseType(g)).ToList())
@@ -196,9 +209,9 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
             string cName = con.ConstructorName.Lexeme;
             if (type.IsHidden) cName = $"_hidden_{con.ConstructorName.File ?? "unknown"}_{cName}";
 
-            if (currentEnv!.Resolve(cName) != null)
+            if (IsDefined(cName, con.ConstructorName))
             {
-                FatalError($"Constructor '{cName}' is already defined", con.ConstructorName);
+                FatalError($"Constructor '{con.ConstructorName.Lexeme}' is already defined", con.ConstructorName);
             }
 
             if (type.IsHidden) localEnv.Define(cName, new ConstructorSymbol(con.ConstructorName, selfType, con.PayloadType));
@@ -220,13 +233,19 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
         if (func.IsHidden) fName = $"_hidden_{func.Identifier.File ?? "unknown"}_{fName}";
         resolvedNames[func] = fName;
 
-        if (currentEnv!.Resolve(fName) != null) FatalError($"Function '{fName}' is already defined", func.Identifier);
+        if (IsDefined(fName, func.Identifier)) FatalError($"Function '{func.Identifier.Lexeme}' is already defined", func.Identifier);
 
         List<Token> gens = func.GenericTypeParams?.Identifiers ?? [];
         HashSet<string> seenGen = [];
 
         foreach (var gt in gens)
-            if (!seenGen.Add(gt.Lexeme)) FatalError($"Duplicate generic parameter '{gt.Lexeme}' in function '{fName}'", gt);
+        {
+            if (!seenGen.Add(gt.Lexeme)) FatalError($"Duplicate generic parameter '{gt.Lexeme}' in function '{func.Identifier.Lexeme}'", gt);
+            if (FindType(gt) != null) FatalError($"Generic parameter '{gt.Lexeme}' in function '{func.Identifier.Lexeme}' shares its name with a type", gt);
+        }
+
+        ValidateTypeExists(func.ReturnType, seenGen);
+        foreach (var param in func.Parameters) ValidateTypeExists(param.DeclaredType, seenGen);
 
         if (!func.IsHidden)
         {
@@ -235,14 +254,7 @@ public partial class Analyzer(Dictionary<string, FileAST> parsedFiles, Diagnosti
                 ValidatePublicVisibility(param.DeclaredType, param.Identifier, "a public function signature", seenGen);
         }
 
-        ValidateTypeExists(func.ReturnType, seenGen);
-
-        List<ITypeAST> paramTypes = [];
-        foreach (var param in func.Parameters)
-        {
-            ValidateTypeExists(param.DeclaredType, seenGen);
-            paramTypes.Add(param.DeclaredType);
-        }
+        List<ITypeAST> paramTypes = [.. func.Parameters.Select(p => p.DeclaredType)];
 
         ITypeAST fullSignature;
         if (paramTypes.Count == 0) fullSignature = new FuncType(new BaseType(intrT["unit"]), func.ReturnType);

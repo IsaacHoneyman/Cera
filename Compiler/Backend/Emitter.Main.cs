@@ -34,13 +34,15 @@ public partial class Emitter(
         { "Ok", 0x05 }
     };
 
-    private byte nextConstructorTag = 0x10;
+    private int nextConstructorTag = 0x10;
 
     private class FuncState(Diagnostics diag)
     {
         public FuncState? Enclosing { get; init; }
         public Chunk Chunk { get; } = new(diag);
         public List<string> Locals { get; } = [];
+        public int ScopeBase { get; set; } = 0; // start of the inlined function's locals
+        public HashSet<int> Captured { get; } = []; // slots captured by a closure
         public List<(string Name, bool IsLocal, int Index)> Upvalues { get; } = [];
     }
 
@@ -53,11 +55,18 @@ public partial class Emitter(
         diag.DetailLog("Creating Bytecode");
 
         // 1. Flat Pass: Allocate all indices, inline functions, variables, and ADT tags
+        HashSet<string> globalNames = [];
+        void EnsureUnique(string name, Token identifier)
+        {
+            if (!globalNames.Add(name)) FatalError($"'{identifier.Lexeme}' is already defined in another file", identifier);
+        }
+
         foreach (var file in parsedFiles.Values)
         {
             foreach (var func in file.Functions)
             {
                 string fName = res.TryGetValue(func, out string? r) ? r : func.Identifier.Lexeme;
+                EnsureUnique(fName, func.Identifier);
                 globalFunctionIndices[fName] = nextFunctionIndex++;
 
                 if (func.IsInline) inlineFunctions[fName] = func;
@@ -66,22 +75,27 @@ public partial class Emitter(
             foreach (var topVar in file.TopVariables)
             {
                 string vName = res.TryGetValue(topVar, out string? r) ? r : topVar.Identifier.Lexeme;
+                EnsureUnique(vName, topVar.Identifier);
                 globalVariables[vName] = topVar.Initializer;
             }
 
             foreach (var typeDecl in file.Types)
             {
+                EnsureUnique(res.TryGetValue(typeDecl, out string? r) ? r : typeDecl.Identifier.Lexeme, typeDecl.Identifier);
+
                 foreach (var constructor in typeDecl.Constructors)
                 {
                     string cName = constructor.ConstructorName.Lexeme;
                     if (typeDecl.IsHidden) cName = $"_hidden_{constructor.ConstructorName.File ?? "unknown"}_{cName}";
 
+                    EnsureUnique(cName, constructor.ConstructorName);
+
                     if (!constructorTags.ContainsKey(cName))
                     {
-                        if (nextConstructorTag == byte.MaxValue)
+                        if (nextConstructorTag > byte.MaxValue)
                             FatalError("Too many ADT constructors across the module. Limit is 255", typeDecl.Identifier);
 
-                        constructorTags[cName] = nextConstructorTag++;
+                        constructorTags[cName] = (byte)nextConstructorTag++;
                     }
                 }
             }
@@ -89,6 +103,7 @@ public partial class Emitter(
             foreach (var ext in file.ExternFunctions) 
             {
                 string eName = res.TryGetValue(ext, out string? r) ? r : ext.Identifier.Lexeme;
+                EnsureUnique(eName, ext.Identifier);
                 globalExterns[eName] = ext;
             }
         }
@@ -110,6 +125,9 @@ public partial class Emitter(
 
     private void CompileFunction(FuncDeclNode func)
     {
+        if (func.Parameters.Count > byte.MaxValue)
+            FatalError($"Too many parameters in function '{func.Identifier.Lexeme}' ({func.Parameters.Count}), max 255.", func.Identifier);
+
         state = new FuncState(diag) { Enclosing = null };
         Locals.Add("<closure_reserved>");
 
@@ -125,11 +143,18 @@ public partial class Emitter(
         module.DefineFunction(new CompiledFunction(func.Identifier.Lexeme, func.Parameters.Count, CurrentChunk, reservedIndex));
     }
 
+    private static int FindLocal(FuncState currentState, string name)
+    {
+        int index = currentState.Locals.LastIndexOf(name);
+        return index >= currentState.ScopeBase ? index : -1;
+    }
+
     private int ResolveUpvalue(FuncState currentState, string name)
     {
-        if (currentState.Enclosing == null) return -1;
+        // inlined bodies can't see their call site
+        if (currentState.Enclosing == null || currentState.ScopeBase > 0) return -1;
 
-        int localIdx = currentState.Enclosing.Locals.LastIndexOf(name);
+        int localIdx = FindLocal(currentState.Enclosing, name);
         if (localIdx != -1)
         {
             return AddUpvalue(currentState, name, true, localIdx);
@@ -151,6 +176,7 @@ public partial class Emitter(
             if (currentState.Upvalues[i].Name == name) return i;
         }
 
+        if (isLocal) currentState.Enclosing!.Captured.Add(index);
         currentState.Upvalues.Add((name, isLocal, index));
         return currentState.Upvalues.Count - 1;
     }

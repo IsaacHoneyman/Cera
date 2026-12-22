@@ -22,6 +22,7 @@ public enum OpCode : byte
     LOAD_UPVALUE = 0x12,  // Load captured variable for closures (LambdaExpr)
     LOAD_FUNCTION = 0x13, // Load a top-level function definition by index
     LOAD_FUNCTION_LONG = 0x14,
+    CLOSE_UPVALUES = 0x15, // Close upvalues from local slot up
 
     // --- Mathematical ALU (0x20 - 0x2F) ---
     ADD = 0x20,

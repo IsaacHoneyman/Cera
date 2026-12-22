@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <math.h>
 #include <time.h>
 #include "intrinsic.h"
@@ -13,6 +15,124 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include "multithreading.h"
+
+static CeraValue string_to_list(CeraValue val)
+{
+    if (val.tag != VAL_STRING)
+        return val;
+
+    ObjString *str = (ObjString *)val.as.obj;
+    CeraValue list;
+    list.tag = VAL_LIST;
+    list.as.obj = NULL;
+    CeraValue *tail = &list;
+
+    uint32_t size;
+    for (uint32_t i = 0; i < str->length; i += size)
+    {
+        ObjList *node = (ObjList *)allocateObject(sizeof(ObjList), VAL_LIST);
+        node->head.tag = VAL_CHAR;
+        node->head.as.int_val = utf8_decode(str->chars + i, str->length - i, &size);
+        node->tail.tag = VAL_LIST;
+        node->tail.as.obj = NULL;
+
+        tail->as.obj = (Obj *)node;
+        tail = &node->tail;
+    }
+
+    release(val);
+    return list;
+}
+
+// Reads until EOF (or newline if by_line), NULL on failure
+static char *read_stream(FILE *file, bool by_line, size_t *length)
+{
+    size_t capacity = 1024;
+    char *buffer = malloc(capacity);
+    *length = 0;
+
+    while (buffer != NULL)
+    {
+        if (by_line)
+        {
+            int c = fgetc(file);
+            if (c == EOF || c == '\n')
+                break;
+            buffer[(*length)++] = (char)c;
+        }
+        else
+        {
+            size_t bytes_read = fread(buffer + *length, 1, capacity - *length, file);
+            if (bytes_read == 0)
+                break;
+            *length += bytes_read;
+        }
+
+        if (*length == capacity)
+        {
+            capacity *= 2;
+            char *bigger = realloc(buffer, capacity);
+            if (bigger == NULL)
+                free(buffer);
+            buffer = bigger;
+        }
+    }
+
+    if (ferror(file))
+    {
+        clearerr(file);
+        free(buffer);
+        return NULL;
+    }
+    return buffer;
+}
+
+// --- Threading Helpers ---
+
+static int reserve_threads(int64_t requested, int len)
+{
+    if (requested > max_system_threads)
+    {
+        log_warning("Requested %" PRId64 " threads exceeds logical hardware limit (%d). Clamping allocation to prevent CPU thrashing.",
+                    requested, max_system_threads);
+    }
+
+    int wanted = (requested < len) ? (int)requested : len;
+    int active = atomic_load(&global_active_threads);
+    int granted;
+    do
+    {
+        granted = (active + wanted > max_system_threads) ? max_system_threads - active : wanted;
+        if (granted <= 1)
+            return 1; // run on the current thread
+    } while (!atomic_compare_exchange_weak(&global_active_threads, &active, active + granted));
+
+    return granted;
+}
+
+static void free_threads(int num_threads)
+{
+    if (num_threads > 1)
+        atomic_fetch_sub(&global_active_threads, num_threads);
+}
+
+// Returns false if the work was done on this thread instead
+static bool spawn_worker(pthread_t *thread, void *(*worker)(void *), void *state, int num_threads)
+{
+    if (num_threads > 1 && pthread_create(thread, NULL, worker, state) == 0)
+        return true;
+
+    ThreadArena *arena = current_arena;
+    worker(state);
+    current_arena = arena;
+    return false;
+}
+
+static void free_arena(ThreadArena *arena)
+{
+    free(arena->base);
+    free(arena);
+}
 
 int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
 {
@@ -99,8 +219,9 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     {
         CeraValue arg = pop(vm);
 
-        char *text = flatten_char_list(arg);
-        printf("%s", text);
+        uint32_t length;
+        char *text = flatten_char_list(arg, &length);
+        fwrite(text, 1, length, stdout);
 
         free(text);
         release(arg);
@@ -114,23 +235,13 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
 
     case INTR_IN:
     {
-        char buffer[1024];
-        if (fgets(buffer, sizeof(buffer), stdin) == NULL)
-        {
-            buffer[0] = '\0';
-        }
-        else
-        {
-            size_t len = strlen(buffer);
-            if (len > 0 && buffer[len - 1] == '\n')
-            {
-                buffer[len - 1] = '\0';
-            }
-        }
+        size_t length;
+        char *buffer = read_stream(stdin, true, &length);
 
         CeraValue result;
         result.tag = VAL_STRING;
-        result.as.obj = (Obj *)newString(buffer);
+        result.as.obj = (Obj *)newStringOfLength(buffer, (buffer != NULL) ? length : 0);
+        free(buffer);
 
         push(vm, result);
         return 0;
@@ -167,7 +278,7 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
 
     case INTR_LIST_TO_ARR:
     {
-        CeraValue lst_val = pop(vm);
+        CeraValue lst_val = string_to_list(pop(vm));
 
         int len = 0;
         ObjList *curr = (ObjList *)lst_val.as.obj;
@@ -241,7 +352,7 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     {
         CeraValue arg = pop(vm);
         char buffer[64];
-        snprintf(buffer, sizeof(buffer), "%ld", (long)arg.as.int_val);
+        snprintf(buffer, sizeof(buffer), "%" PRId64, arg.as.int_val);
 
         CeraValue result;
         result.tag = VAL_STRING;
@@ -282,17 +393,19 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     case INTR_CHARS_TO_INT:
     {
         CeraValue arg = pop(vm);
-        char *str = flatten_char_list(arg);
+        char *str = flatten_char_list(arg, NULL);
 
         char *endptr;
+        errno = 0;
         int64_t parsed_val = strtoll(str, &endptr, 10);
+        bool has_number = (endptr != str && errno != ERANGE);
         while (*endptr != '\0' && isspace((unsigned char)*endptr))
         {
             endptr++;
         }
 
         CeraValue payload;
-        bool is_some = (str != endptr && *endptr == '\0');
+        bool is_some = (has_number && *endptr == '\0');
 
         if (is_some)
         {
@@ -320,17 +433,18 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     case INTR_CHARS_TO_FLOAT:
     {
         CeraValue arg = pop(vm);
-        char *str = flatten_char_list(arg);
+        char *str = flatten_char_list(arg, NULL);
 
         char *endptr;
         double parsed_val = strtod(str, &endptr);
+        bool has_number = (endptr != str);
         while (*endptr != '\0' && isspace((unsigned char)*endptr))
         {
             endptr++;
         }
 
         CeraValue payload;
-        bool is_some = (str != endptr && *endptr == '\0');
+        bool is_some = (has_number && *endptr == '\0');
 
         if (is_some)
         {
@@ -365,17 +479,15 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
 
         if (left_is_str || right_is_str)
         {
-            char *s1 = flatten_char_list(left);
-            char *s2 = flatten_char_list(right);
+            uint32_t len1, len2;
+            char *s1 = flatten_char_list(left, &len1);
+            char *s2 = flatten_char_list(right, &len2);
 
-            uint32_t len = strlen(s1) + strlen(s2);
-            char *temp_buf = malloc(len + 1);
-            strcpy(temp_buf, s1);
-            strcat(temp_buf, s2);
+            s1 = realloc(s1, len1 + len2 + 1);
+            memcpy(s1 + len1, s2, len2);
 
-            ObjString *new_str = newString(temp_buf);
+            ObjString *new_str = newStringOfLength(s1, len1 + len2);
 
-            free(temp_buf);
             free(s1);
             free(s2);
             release(left);
@@ -462,10 +574,12 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         CeraValue result;
         result.tag = VAL_INT;
 
-        int64_t high = (int64_t)rand();
-        int64_t low = (int64_t)rand();
+        // rand() only guarantees 15 random bits
+        uint64_t bits = 0;
+        for (int i = 0; i < 5; i++)
+            bits = (bits << 15) ^ (uint64_t)(rand() & 0x7FFF);
 
-        result.as.int_val = (high << 32) | low;
+        result.as.int_val = (int64_t)bits;
         push(vm, result);
         return 0;
     }
@@ -484,13 +598,18 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     case INTR_READ:
     {
         CeraValue path_val = pop(vm);
-        char *path = flatten_char_list(path_val);
+        char *path = flatten_char_list(path_val, NULL);
         FILE *file = fopen(path, "rb");
 
         CeraValue payload;
         bool is_ok = false;
 
-        if (file == NULL)
+        size_t size;
+        char *content = (file != NULL) ? read_stream(file, false, &size) : NULL;
+        if (file != NULL)
+            fclose(file);
+
+        if (content == NULL)
         {
             char err_buf[256];
             snprintf(err_buf, sizeof(err_buf), "File could not be opened: %s", path);
@@ -499,21 +618,10 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         }
         else
         {
-            fseek(file, 0, SEEK_END);
-            long size = ftell(file);
-            fseek(file, 0, SEEK_SET);
-
-            // Avoid double memory copying for large files by building manually here
-            ObjString *content_str = (ObjString *)allocateObject(sizeof(ObjString), VAL_STRING);
-            content_str->length = size;
-            content_str->chars = malloc(size + 1);
-            size_t read_bytes = fread(content_str->chars, 1, size, file);
-            content_str->chars[read_bytes] = '\0';
-            fclose(file);
-
             is_ok = true;
             payload.tag = VAL_STRING;
-            payload.as.obj = (Obj *)content_str;
+            payload.as.obj = (Obj *)newStringOfLength(content, size);
+            free(content);
         }
 
         ObjADT *result_adt = newResult(is_ok, payload);
@@ -533,8 +641,9 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         CeraValue content = pop(vm);
         CeraValue path = pop(vm);
 
-        char *file_path = flatten_char_list(path);
-        char *file_data = flatten_char_list(content);
+        uint32_t length;
+        char *file_path = flatten_char_list(path, NULL);
+        char *file_data = flatten_char_list(content, &length);
 
         const char *mode = (intrinsic_id == INTR_WRITE) ? "w" : "a";
         FILE *f = fopen(file_path, mode);
@@ -542,7 +651,11 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         CeraValue payload;
         bool is_ok = false;
 
-        if (f == NULL)
+        bool written = (f != NULL && fwrite(file_data, 1, length, f) == length);
+        if (f != NULL && fclose(f) != 0)
+            written = false;
+
+        if (!written)
         {
             payload.tag = VAL_STRING;
             payload.as.obj = (Obj *)newString((intrinsic_id == INTR_WRITE)
@@ -551,9 +664,6 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         }
         else
         {
-            fputs(file_data, f);
-            fclose(f);
-
             is_ok = true;
             payload.tag = VAL_UNIT;
             payload.as.int_val = 0;
@@ -626,50 +736,37 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     case INTR_READ_BIN:
     {
         CeraValue path_val = pop(vm);
-        char *path = flatten_char_list(path_val);
+        char *path = flatten_char_list(path_val, NULL);
         FILE *file = fopen(path, "rb");
 
         CeraValue payload;
         bool is_ok = false;
 
-        if (file == NULL)
+        size_t size;
+        uint8_t *buffer = (file != NULL) ? (uint8_t *)read_stream(file, false, &size) : NULL;
+        if (file != NULL)
+            fclose(file);
+
+        if (buffer == NULL)
         {
             payload.tag = VAL_STRING;
             payload.as.obj = (Obj *)newString("Failed to open binary file");
         }
         else
         {
-            fseek(file, 0, SEEK_END);
-            long size = ftell(file);
-            fseek(file, 0, SEEK_SET);
-
-            ObjArray *arr = newArray(size);
-            uint8_t *buffer = malloc(size);
-
-            size_t bytes_read = fread(buffer, 1, size, file);
-            fclose(file);
-
-            if (bytes_read != (size_t)size)
+            ObjArray *arr = newArray((int)size);
+            for (size_t i = 0; i < size; i++)
             {
-                free(buffer);
-                payload.tag = VAL_STRING;
-                payload.as.obj = (Obj *)newString("I/O Fault: File read interrupted or corrupted");
+                CeraValue byte_val;
+                byte_val.tag = VAL_INT;
+                byte_val.as.int_val = buffer[i];
+                arr->elements[i] = byte_val;
             }
-            else
-            {
-                for (long i = 0; i < size; i++)
-                {
-                    CeraValue byte_val;
-                    byte_val.tag = VAL_INT;
-                    byte_val.as.int_val = buffer[i];
-                    arr->elements[i] = byte_val;
-                }
-                free(buffer);
+            free(buffer);
 
-                is_ok = true;
-                payload.tag = VAL_ARRAY;
-                payload.as.obj = (Obj *)arr;
-            }
+            is_ok = true;
+            payload.tag = VAL_ARRAY;
+            payload.as.obj = (Obj *)arr;
         }
 
         ObjADT *result_adt = newResult(is_ok, payload);
@@ -688,30 +785,26 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         CeraValue data_val = pop(vm);
         CeraValue path_val = pop(vm);
 
-        char *file_path = flatten_char_list(path_val);
+        char *file_path = flatten_char_list(path_val, NULL);
         ObjArray *arr = (ObjArray *)data_val.as.obj;
         FILE *f = fopen(file_path, "wb");
 
         CeraValue payload;
         bool is_ok = false;
 
-        if (f == NULL)
+        bool written = (f != NULL);
+        for (int i = 0; written && i < arr->length; i++)
+            written = (fputc((uint8_t)arr->elements[i].as.int_val, f) != EOF);
+        if (f != NULL && fclose(f) != 0)
+            written = false;
+
+        if (!written)
         {
             payload.tag = VAL_STRING;
             payload.as.obj = (Obj *)newString("Failed to write binary file");
         }
         else
         {
-            uint8_t *buffer = malloc(arr->length);
-            for (int i = 0; i < arr->length; i++)
-            {
-                buffer[i] = (uint8_t)arr->elements[i].as.int_val;
-            }
-
-            fwrite(buffer, 1, arr->length, f);
-            fclose(f);
-            free(buffer);
-
             is_ok = true;
             payload.tag = VAL_UNIT;
             payload.as.int_val = 0;
@@ -755,11 +848,10 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     {
         CeraValue closure_val = pop(vm);
         CeraValue threads_val = pop(vm);
-        CeraValue list_val = pop(vm);
+        CeraValue list_val = string_to_list(pop(vm));
 
         ObjClosure *mapped_func = (ObjClosure *)closure_val.as.obj;
         ObjList *target_list = (ObjList *)list_val.as.obj;
-        int requested_threads = (int)threads_val.as.int_val;
 
         int len = 0;
         ObjList *curr = target_list;
@@ -776,34 +868,17 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             return 0;
         }
 
-        int num_threads = 1; 
-        
-        if (requested_threads > 1) {
-            if (requested_threads > max_system_threads) {
-                log_warning("Requested %d threads exceeds logical hardware limit (%d). Clamping allocation to prevent CPU thrashing.", 
-                    requested_threads, max_system_threads);
-            }
-
-            int active = atomic_load(&global_active_threads);
-            if (active < max_system_threads) {
-                num_threads = (len < requested_threads) ? len : requested_threads;
-                
-                if (active + num_threads > max_system_threads) {
-                    num_threads = max_system_threads - active;
-                }
-            }
-        }
-
-        atomic_fetch_add(&global_active_threads, num_threads);
+        int num_threads = reserve_threads(threads_val.as.int_val, len);
 
         int chunk_size = len / num_threads;
         int remainder = len % num_threads;
 
         pthread_t threads[num_threads];
+        bool spawned[num_threads];
         WorkerState states[num_threads];
 
-        pin_value(closure_val);
-        pin_value(list_val);
+        pin_value(closure_val, vm->thread_depth + 1);
+        pin_value(list_val, vm->thread_depth + 1);
 
         ObjList *chunk_start = target_list;
         for (int i = 0; i < num_threads; i++)
@@ -816,9 +891,11 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             states[i].result_list.as.obj = NULL;
             states[i].result_tail = NULL;
 
+            states[i].thread_depth = vm->thread_depth + 1;
+
             // Notice we only spawn if we actually have more than 1 thread!
-            // Otherwise, we could just run it synchronously on the master thread to save POSIX overhead.
-            pthread_create(&threads[i], NULL, run_worker, &states[i]);
+            // Otherwise it runs synchronously on the current thread to save POSIX overhead.
+            spawned[i] = spawn_worker(&threads[i], run_worker, &states[i], num_threads);
 
             for (int j = 0; j < states[i].chunk_size; j++)
             {
@@ -828,11 +905,11 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
 
         for (int i = 0; i < num_threads; i++)
         {
-            pthread_join(threads[i], NULL);
+            if (spawned[i]) pthread_join(threads[i], NULL);
         }
 
         // Release the resources back to the global pool
-        atomic_fetch_sub(&global_active_threads, num_threads);
+        free_threads(num_threads);
 
         CeraValue final_list;
         final_list.tag = VAL_LIST;
@@ -848,13 +925,12 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             }
         }
 
-        unpin_value(closure_val);
-        unpin_value(list_val);
+        unpin_value(closure_val, vm->thread_depth + 1);
+        unpin_value(list_val, vm->thread_depth + 1);
 
         for (int i = 0; i < num_threads; i++)
         {
-            free(states[i].arena_ptr->base);
-            free(states[i].arena_ptr);
+            free_arena(states[i].arena_ptr);
         }
 
         release(list_val);
@@ -869,11 +945,10 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
     {
         CeraValue closure_val = pop(vm);
         CeraValue threads_val = pop(vm);
-        CeraValue list_val = pop(vm);
+        CeraValue list_val = string_to_list(pop(vm));
 
         ObjClosure *mapped_func = (ObjClosure *)closure_val.as.obj;
         ObjList *target_list = (ObjList *)list_val.as.obj;
-        int requested_threads = (int)threads_val.as.int_val;
 
         int len = 0;
         ObjList *curr = target_list;
@@ -890,24 +965,7 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             return 0;
         }
 
-        int num_threads = 1; 
-        if (requested_threads > 1) {
-            if (requested_threads > max_system_threads) {
-                log_warning("Requested %d threads exceeds logical hardware limit (%d). Clamping allocation to prevent CPU thrashing.", 
-                    requested_threads, max_system_threads);
-            }
-
-            int active = atomic_load(&global_active_threads);
-            if (active < max_system_threads) {
-                num_threads = (len < requested_threads) ? len : requested_threads;
-                
-                if (active + num_threads > max_system_threads) {
-                    num_threads = max_system_threads - active;
-                }
-            }
-        }
-
-        atomic_fetch_add(&global_active_threads, num_threads);
+        int num_threads = reserve_threads(threads_val.as.int_val, len);
 
         CeraValue *input_array = malloc(sizeof(CeraValue) * len);
         CeraValue *result_array = malloc(sizeof(CeraValue) * len);
@@ -927,21 +985,23 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         shared.active_module = vm->active_module;
 
         pthread_t threads[num_threads];
+        bool spawned[num_threads];
         PoolWorkerState states[num_threads];
 
-        pin_value(closure_val);
-        pin_value(list_val);
+        pin_value(closure_val, vm->thread_depth + 1);
+        pin_value(list_val, vm->thread_depth + 1);
 
         for (int i = 0; i < num_threads; i++) {
             states[i].shared = &shared;
-            pthread_create(&threads[i], NULL, run_pool_worker, &states[i]);
+            states[i].thread_depth = vm->thread_depth + 1;
+            spawned[i] = spawn_worker(&threads[i], run_pool_worker, &states[i], num_threads);
         }
 
         for (int i = 0; i < num_threads; i++) {
-            pthread_join(threads[i], NULL);
+            if (spawned[i]) pthread_join(threads[i], NULL);
         }
 
-        atomic_fetch_sub(&global_active_threads, num_threads);
+        free_threads(num_threads);
 
         CeraValue current_tail;
         current_tail.tag = VAL_LIST;
@@ -956,12 +1016,11 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             current_tail.as.obj = (Obj *)node;
         }
 
-        unpin_value(closure_val);
-        unpin_value(list_val);
+        unpin_value(closure_val, vm->thread_depth + 1);
+        unpin_value(list_val, vm->thread_depth + 1);
 
         for (int i = 0; i < num_threads; i++) {
-            free(states[i].arena_ptr->base);
-            free(states[i].arena_ptr);
+            free_arena(states[i].arena_ptr);
         }
         
         free(input_array);
@@ -979,22 +1038,22 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         CeraValue f2_val = pop(vm);
         CeraValue f1_val = pop(vm);
         
-        InvokeWorkerState state1 = { (ObjClosure *)f1_val.as.obj, vm->active_module, NULL, {0} };
-        InvokeWorkerState state2 = { (ObjClosure *)f2_val.as.obj, vm->active_module, NULL, {0} };
+        InvokeWorkerState state1 = { (ObjClosure *)f1_val.as.obj, vm->active_module, NULL, {0}, vm->thread_depth + 1 };
+        InvokeWorkerState state2 = { (ObjClosure *)f2_val.as.obj, vm->active_module, NULL, {0}, vm->thread_depth + 1 };
 
-        atomic_fetch_add(&global_active_threads, 2);
-        
+        int num_threads = (max_system_threads > 1) ? reserve_threads(2, 2) : 1;
+
         pthread_t thread1, thread2;
-        pin_value(f1_val);
-        pin_value(f2_val);
+        pin_value(f1_val, vm->thread_depth + 1);
+        pin_value(f2_val, vm->thread_depth + 1);
 
-        pthread_create(&thread1, NULL, run_invoke_worker, &state1);
-        pthread_create(&thread2, NULL, run_invoke_worker, &state2);
+        bool spawned1 = spawn_worker(&thread1, run_invoke_worker, &state1, num_threads);
+        bool spawned2 = spawn_worker(&thread2, run_invoke_worker, &state2, num_threads);
 
-        pthread_join(thread1, NULL);
-        pthread_join(thread2, NULL);
+        if (spawned1) pthread_join(thread1, NULL);
+        if (spawned2) pthread_join(thread2, NULL);
         
-        atomic_fetch_sub(&global_active_threads, 2);
+        free_threads(num_threads);
 
         ObjTuple *tuple = (ObjTuple *)allocateObject(sizeof(ObjTuple), VAL_TUPLE);
         tuple->length = 2;
@@ -1002,13 +1061,13 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         tuple->elements[0] = state1.result;
         tuple->elements[1] = state2.result;
 
-        unpin_value(f1_val);
-        unpin_value(f2_val);
+        unpin_value(f1_val, vm->thread_depth + 1);
+        unpin_value(f2_val, vm->thread_depth + 1);
         release(f1_val);
         release(f2_val);
         
-        free(state1.arena_ptr->base); free(state1.arena_ptr);
-        free(state2.arena_ptr->base); free(state2.arena_ptr);
+        free_arena(state1.arena_ptr);
+        free_arena(state2.arena_ptr);
 
         CeraValue res;
         res.tag = VAL_TUPLE;
@@ -1022,11 +1081,10 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
         CeraValue closure_val = pop(vm);
         CeraValue init_val = pop(vm);
         CeraValue threads_val = pop(vm);
-        CeraValue list_val = pop(vm);
+        CeraValue list_val = string_to_list(pop(vm));
 
         ObjClosure *func = (ObjClosure *)closure_val.as.obj;
         ObjList *target_list = (ObjList *)list_val.as.obj;
-        int requested_threads = (int)threads_val.as.int_val;
 
         int len = 0;
         ObjList *curr = target_list;
@@ -1040,31 +1098,18 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             return 0;
         }
 
-        int num_threads = 1; 
-        if (requested_threads > 1) {
-            if (requested_threads > max_system_threads) {
-                log_warning("Requested %d threads exceeds logical hardware limit.", requested_threads);
-            }
-            int active = atomic_load(&global_active_threads);
-            if (active < max_system_threads) {
-                num_threads = (len < requested_threads) ? len : requested_threads;
-                if (active + num_threads > max_system_threads) {
-                    num_threads = max_system_threads - active;
-                }
-            }
-        }
-
-        atomic_fetch_add(&global_active_threads, num_threads);
+        int num_threads = reserve_threads(threads_val.as.int_val, len);
 
         int chunk_size = len / num_threads;
         int remainder = len % num_threads;
 
         pthread_t threads[num_threads];
+        bool spawned[num_threads];
         FoldWorkerState states[num_threads];
 
-        pin_value(closure_val);
-        pin_value(list_val);
-        pin_value(init_val); 
+        pin_value(closure_val, vm->thread_depth + 1);
+        pin_value(list_val, vm->thread_depth + 1);
+        pin_value(init_val, vm->thread_depth + 1); 
 
         ObjList *chunk_start = target_list;
         for (int i = 0; i < num_threads; i++)
@@ -1074,59 +1119,56 @@ int execute_intrinsic(VM *vm, uint8_t intrinsic_id)
             states[i].chunk_head = chunk_start;
             states[i].chunk_size = chunk_size + (i < remainder ? 1 : 0);
             states[i].init_val = init_val;
-
-            pthread_create(&threads[i], NULL, run_fold_worker, &states[i]);
+            states[i].thread_depth = vm->thread_depth + 1;
 
             for (int j = 0; j < states[i].chunk_size; j++) {
-                if (chunk_start != NULL) chunk_start = (ObjList *)chunk_start->tail.as.obj;
+                chunk_start = (ObjList *)chunk_start->tail.as.obj;
             }
+
+            // init is only applied once, other chunks start from their first element
+            if (i > 0) {
+                states[i].init_val = states[i].chunk_head->head;
+                states[i].chunk_head = (ObjList *)states[i].chunk_head->tail.as.obj;
+                states[i].chunk_size--;
+            }
+
+            spawned[i] = spawn_worker(&threads[i], run_fold_worker, &states[i], num_threads);
         }
 
         for (int i = 0; i < num_threads; i++) {
-            pthread_join(threads[i], NULL);
+            if (spawned[i]) pthread_join(threads[i], NULL);
         }
         
-        atomic_fetch_sub(&global_active_threads, num_threads);
+        free_threads(num_threads);
 
-        ObjList *final_list = NULL;
-        for (int i = num_threads - 1; i >= 0; i--) {
-            ObjList *node = malloc(sizeof(ObjList)); 
-            node->head = states[i].result;
-            node->tail.tag = VAL_LIST;
-            node->tail.as.obj = (Obj*)final_list;
-            final_list = node;
+        // Combine the chunks
+        ObjList nodes[num_threads];
+        for (int i = 0; i < num_threads; i++) {
+            nodes[i].head = states[i].result;
+            nodes[i].tail.tag = VAL_LIST;
+            nodes[i].tail.as.obj = (i + 1 < num_threads) ? (Obj *)&nodes[i + 1] : NULL;
         }
 
-        FoldWorkerState master_state;
-        master_state.func = func;
-        master_state.active_module = vm->active_module;
-        master_state.chunk_head = final_list;
-        master_state.chunk_size = num_threads;
-        master_state.init_val = init_val;
+        FoldWorkerState master_state = states[0];
+        if (num_threads > 1) {
+            master_state.chunk_head = &nodes[1];
+            master_state.chunk_size = num_threads - 1;
+            master_state.init_val = states[0].result;
+            spawn_worker(NULL, run_fold_worker, &master_state, 1);
 
-        pthread_t master_fold_thread;
-        pthread_create(&master_fold_thread, NULL, run_fold_worker, &master_state);
-        pthread_join(master_fold_thread, NULL);
-
-        ObjList *curr_cleanup = final_list;
-        while (curr_cleanup != NULL) {
-            ObjList *next = (ObjList*)curr_cleanup->tail.as.obj;
-            free(curr_cleanup);
-            curr_cleanup = next;
+            free_arena(master_state.arena_ptr);
+            for (int i = 0; i < num_threads; i++)
+                release(states[i].result);
         }
 
         // Cleanup all worker arenas
         for (int i = 0; i < num_threads; i++) {
-            free(states[i].arena_ptr->base);
-            free(states[i].arena_ptr);
+            free_arena(states[i].arena_ptr);
         }
         
-        free(master_state.arena_ptr->base);
-        free(master_state.arena_ptr);
-
-        unpin_value(init_val);
-        unpin_value(closure_val);
-        unpin_value(list_val);
+        unpin_value(init_val, vm->thread_depth + 1);
+        unpin_value(closure_val, vm->thread_depth + 1);
+        unpin_value(list_val, vm->thread_depth + 1);
 
         release(init_val);
         release(closure_val);

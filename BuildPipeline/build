@@ -45,11 +45,11 @@ rm -f ./$LINUX_DIR/bin/*.pdb
 # =========================================================================
 echo "Compiling C virtual machine..."
 
-# Windows VM (Cross-compiled via MinGW)
-x86_64-w64-mingw32-gcc $VM_SRC/*.c -O3 -pthread -I./libffi_mingw/include -L./libffi_mingw/lib -lffi -lm -o ./$WIN_DIR/bin/ceravm.exe
+# Windows VM (Cross-compiled via MinGW, statically linked so libffi and winpthread DLLs are not needed)
+x86_64-w64-mingw32-gcc $VM_SRC/*.c -O3 -fwrapv -pthread -DFFI_STATIC_BUILD -I./libffi_mingw/include -L./libffi_mingw/lib -static -lffi -lm -o ./$WIN_DIR/bin/ceravm.exe
 
 # Linux VM (Native compilation)
-gcc $VM_SRC/*.c -O3 -pthread -lm $(pkg-config --cflags --libs libffi) -ldl -o ./$LINUX_DIR/bin/ceravm
+gcc $VM_SRC/*.c -O3 -fwrapv -pthread -lm $(pkg-config --cflags --libs libffi) -ldl -o ./$LINUX_DIR/bin/ceravm
 
 # =========================================================================
 # 4. Standard Library Assembly

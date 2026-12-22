@@ -7,7 +7,7 @@ namespace Cera.Compiler.Analyzer;
 public abstract record Symbol(Token DeclToken, ITypeAST? Type);
 
 /// <summary> Represents standard variable bindings, function parameters. </summary>
-public record VarSymbol(Token DeclToken, ITypeAST? Type) 
+public record VarSymbol(Token DeclToken, ITypeAST? Type, bool IsGlobal = false) 
     : Symbol(DeclToken, Type);
 
 /// <summary>

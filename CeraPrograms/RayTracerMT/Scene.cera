@@ -1,4 +1,4 @@
-hidden import "Vector.cera";
+import "Vector.cera";
 hidden import "Collection.cera";
 hidden import "Math.cera";
 

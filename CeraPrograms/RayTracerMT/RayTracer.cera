@@ -15,13 +15,13 @@ inline def parseArg(args: char list arr, index: int, defaultVal: int) : int = {
 }
 
 def entry(args: char list arr) : int = {
-    var width: int = parseArg(args, 1, 200);
-    var height: int = parseArg(args, 2, 100);
+    var width: int = parseArg(args, 0, 200);
+    var height: int = parseArg(args, 1, 100);
     var hWidth : float = intToFloat(width) / 2.0;
     var hHeight : float = intToFloat(height) / 2.0;
-    var depth: int = parseArg(args, 3, 3); 
-    var shadowSamples: int = parseArg(args, 4, 8); 
-    var aaSamples: int = parseArg(args, 5, 4);   
+    var depth: int = parseArg(args, 2, 3); 
+    var shadowSamples: int = parseArg(args, 3, 8); 
+    var aaSamples: int = parseArg(args, 4, 4);   
 
     var startTime: int = uptime(); 
     

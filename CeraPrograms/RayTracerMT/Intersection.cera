@@ -1,5 +1,5 @@
-hidden import "Scene.cera";
-hidden import "Vector.cera";
+import "Scene.cera";
+import "Vector.cera";
 
 var shadowBias: float = 0.001;
 var farDist: float = 99999.0;

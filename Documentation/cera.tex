@@ -43,7 +43,7 @@
 
 
 % --- Document Metadata ---
-\title{\textbf{Cera Functional Language - 1.1}}
+\title{\textbf{Cera Functional Language - 1.2.1}}
 \author{\textbf{Isaac Honeyman}}
 
 \begin{document}
@@ -125,7 +125,7 @@ def foo() : unit = {
     var s: char list = "hello world";
     var w: bool arr = arr[true, false, true];
     var u: (int * int * int) = (1, 2, 3);
-    var f: int -> int -> int = 
+    var f: (int * int) -> int = 
       func (x: int, y: int) : int = x + y;
     ();
 }
@@ -160,7 +160,7 @@ def normalizeVector(x: float, y: float, z: float) :
 \end{lstlisting}
 
 \begin{lstlisting}[language=Cera, title={Destructuring via Variable Declarations}, basicstyle=\ttfamily]
-var consts = (3.14, 2.72)
+var consts = (3.14, 2.72);
 
 def calculateExtents(points: (float * float) list) : unit = {
     // 1. Unpacking a constructor payload
@@ -807,7 +807,7 @@ The binary file is structured sequentially into a rigid hierarchy:
 \subsubsection*{1. File Header}
 \begin{itemize}
     \item \textbf{Magic Number (4 bytes):} The ASCII characters \texttt{C E R A}.
-    \item \textbf{Version Data (4 bytes):} A 32-bit integer indicating the compiler version (e.g., \texttt{1}).
+    \item \textbf{Version Data (4 bytes):} A 32-bit integer indicating the bytecode version (currently \texttt{4}). The VM refuses to load any other version.
     \item \textbf{Entry Point Index (4 bytes):} A 32-bit integer pointing to the global index of the \texttt{entry} function. If the module is a library, this evaluates to \texttt{-1}.
     \item \textbf{Function Count (4 bytes):} A 32-bit integer declaring the total number of functions in the module.
 \end{itemize}
@@ -851,10 +851,11 @@ The Cera Virtual Machine implements a specialized Stack-Machine ISA. Operands ar
 \subsubsection*{Environment \& Scoping}
 \begin{itemize}
     \item \texttt{LOAD\_LOCAL (0x10)}: Consumes a 1-byte index, pushing the value of a local variable from the current Call Frame's window.
-    \item \texttt{STORE\_LOCAL (0x11)}: Consumes a 1-byte index, popping the top stack value and storing it in the local scope.
+    \item \texttt{STORE\_LOCAL (0x11)}: Consumes a 1-byte index, storing the top stack value in the local scope without popping it.
     \item \texttt{LOAD\_UPVALUE (0x12)}: Consumes a 1-byte index, pushing a captured variable from the active closure's heap-allocated upvalue array.
     \item \texttt{LOAD\_FUNCTION (0x13)}: Consumes a 1-byte global index, pushing a function pointer to the stack.
     \item \texttt{LOAD\_FUNCTION\_LONG (0x14)}: Consumes a 2-byte global index (Little-Endian), pushing a function pointer.
+    \item \texttt{CLOSE\_UPVALUES (0x15)}: Consumes a 1-byte index, closing every open upvalue that points at or above that local slot. Emitted when a scope containing captured variables ends before its function does.
 \end{itemize}
 
 \subsubsection*{Arithmetic \& Logic Unit (ALU)}
@@ -890,7 +891,7 @@ The Cera Virtual Machine implements a specialized Stack-Machine ISA. Operands ar
     \item \texttt{CALL\_GLOBAL\_LONG (0x66)}: Consumes a 2-byte global index (Little-Endian) and a 1-byte argument count for static execution.
     \item \texttt{TAIL\_CALL\_GLOBAL (0x67)}: Consumes a 1-byte global index and a 1-byte argument count. Overwrites the current Call Frame for static recursion, maintaining $O(1)$ spatial complexity.
     \item \texttt{TAIL\_CALL\_GLOBAL\_LONG (0x68)}: Consumes a 2-byte global index (Little-Endian) and a 1-byte argument count for static recursion.
-    \item \texttt{CALL\_FFI (0x69)}: Consumes a 1-byte argument count, a 2-byte library path constant index, and a 2-byte function identifier constant index. Dynamically loads unmanaged shared libraries, marshals stack operands to the C ABI, executes the external pointer, and pushes the result.
+    \item \texttt{CALL\_FFI (0x69)}: Consumes a 1-byte argument count, a 2-byte library path constant index, a 2-byte function identifier constant index, and a 1-byte \texttt{ValueTag} for the return type. Dynamically loads unmanaged shared libraries, marshals stack operands to the C ABI, executes the external pointer, and pushes the result.
 \end{itemize}
 
 \subsubsection*{Memory Allocation \& Data Structures}
@@ -966,7 +967,7 @@ First-class functions in CeraVM are managed via closures. A closure securely enc
 
 \begin{itemize}
     \item \textbf{Dynamic Capture:} When the VM executes \texttt{OP\_MAKE\_CLOSURE}, it dynamically allocates an \texttt{ObjClosure} on the heap. The VM then iterates over the compiler-provided arguments to capture local variables from the active stack frame into \texttt{ObjUpvalue} structures.
-    \item \textbf{Open vs. Closed Upvalues:} While the parent function is actively executing, the upvalue remains ``open,'' pointing directly to the live memory address on the stack. When the parent function executes an \texttt{OP\_RETURN}, the VM intercepts the operation via \texttt{close\_upvalues()}. The active values are physically copied from the stack into the heap-allocated \texttt{ObjUpvalue}, securing the state for the lambda function to access long after the parent scope is destroyed.
+    \item \textbf{Open vs. Closed Upvalues:} While the parent function is actively executing, the upvalue remains ``open,'' pointing directly to the live memory address on the stack. When the parent function executes an \texttt{OP\_RETURN} (or an \texttt{OP\_CLOSE\_UPVALUES} at the end of an inner scope), the VM intercepts the operation via \texttt{close\_upvalues()}. The active values are physically copied from the stack into the heap-allocated \texttt{ObjUpvalue}, securing the state for the lambda function to access long after the parent scope is destroyed.
 \end{itemize}
 
 % =========================================================================
@@ -976,7 +977,7 @@ First-class functions in CeraVM are managed via closures. A closure securely enc
 CeraVM handles Algebraic Data Types (ADTs) as dynamically tagged heap structures.
 
 \begin{itemize}
-    \item \textbf{ADT Construction:} The \texttt{OP\_ALLOC\_CON} instruction allocates an \texttt{ObjADT} on the heap, wrapping an internal payload (if any) and a compiler-assigned \texttt{adt\_tag} (e.g., \texttt{0x04} for \texttt{Ok}, \texttt{0x05} for \texttt{Error}).
+    \item \textbf{ADT Construction:} The \texttt{OP\_ALLOC\_CON} instruction allocates an \texttt{ObjADT} on the heap, wrapping an internal payload (if any) and a compiler-assigned \texttt{adt\_tag} (e.g., \texttt{0x05} for \texttt{Ok}, \texttt{0x04} for \texttt{Error}).
     \item \textbf{Structural Evaluation:} When a \texttt{switch} expression evaluates a pattern, the VM utilizes \texttt{OP\_MATCH\_TAG} to compare the top object's internal tag against the expected bytecode argument.
     \item \textbf{Masquerading:} To optimize memory allocations, CeraVM permits structural masquerading. For example, a native \texttt{ObjString} can be safely evaluated by the pattern matching engine as an \texttt{ObjList}. An empty string securely matches the \texttt{Nil} tag (\texttt{0x00}), while a populated string matches the \texttt{Cons} tag (\texttt{0x01}), allowing developers to map over strings without redundant memory duplication.
     \item \textbf{Destructuring:} Upon a successful pattern match, the VM utilizes explicit unpacking instructions (e.g., \texttt{OP\_UNPACK\_CON}, \texttt{OP\_UNPACK\_TUPLE}, \texttt{OP\_UNPACK\_LIST}) to forcefully extract the encapsulated payloads from the heap and push them sequentially onto the operand stack, securely binding them to the active scope window.
@@ -1033,7 +1034,7 @@ The toolchain segregates the compilation and execution phases to allow for the d
 \begin{itemize}
     \item \textbf{\texttt{cera build <file.cera> [compiler\_flags]}:} Invokes the C\# frontend. The compiler performs lexical analysis, semantic type-checking, and bytecode emission, outputting a serialized \texttt{.cerabc} file to the local \texttt{Out/ByteCode/} directory.
     \item \textbf{\texttt{cera run [vm\_flags] <file.cerabc> [program\_args]}:} Invokes the CeraVM backend. The virtual machine loads the pre-compiled Intermediate Representation (IR) into memory and begins the fetch-decode-execute loop.
-    \item \textbf{\texttt{cera exec <file.cera>}:} A sequential orchestration command. It automatically executes a \texttt{build} followed immediately by a \texttt{run}, providing a seamless execution experience during active software development.
+    \item \textbf{\texttt{cera exec <file.cera> [program\_args]}:} A sequential orchestration command. It automatically executes a \texttt{build} followed immediately by a \texttt{run}, providing a seamless execution experience during active software development.
     \item \textbf{\texttt{cera clear}:} A workspace cleanup utility that forcefully deletes the \texttt{Out/} directory, flushing all legacy bytecode and diagnostic dumps.
     \item \textbf{\texttt{cera version}:} Outputs the current installed Cera version.
     \item \textbf{\texttt{cera help}:} Outputs list of cera commands and usage.
@@ -1102,6 +1103,24 @@ The inital release of the Cera functional programming language.
     \item \textbf{ALU Fast-Paths:} Implemented \texttt{OP\_ADD\_1} and \texttt{OP\_SUB\_1} to optimize iteration counters. Implemented Fused Relational Jumps (e.g., \texttt{OP\_JUMP\_IF\_FALSE\_LT}) to compute boolean expressions and branch control flow in a single, non-allocating instruction cycle.
     \item \textbf{Memory Fast-Paths:} \texttt{OP\_JUMP\_IF\_LOCAL\_NOT\_EQ\_CONST}, comparing local slots directly against the constant pool without pushing them to the stack.
     \item \textbf{VM \& Compiler Bug Fixes: } Bug fixes, including VM message colours, and lambda unit usage.
+\end{itemize}
+
+% =========================================================================
+\subsection*{22/12/26 - 1.2.1 (The Bug Fix Update)} 
+\begin{itemize}
+    \item \textbf{Compiler Fixes: } Variable shadowing, captured variables, inline functions and nested switch cases no longer read the wrong stack slot. Nested comments, character escapes, unicode characters, generics directly before an \texttt{=}, recursive lambdas, unused generics and natives used as values now all work as documented.
+    \item \textbf{Stricter Checks: } Duplicate names (across files, or hidden and public in the same file), wrong argument and generic counts, generics named after a type, non-literal top level variables and defaults, and out of range integers are now compile errors, rather than silently doing the wrong thing.
+    \item \textbf{VM Fixes: } Recursion limit raised from 256 to 262144 calls. Integer division by zero is now a clean error. Strings are now full UTF-8, long lists no longer overflow the C stack when freed or compared, and the \texttt{int} returned by \texttt{entry} is now the exit code.
+    \item \textbf{Threading \& FFI Fixes: } Values shared between threads are no longer freed early or corrupted, thread counts are properly clamped, and FFI functions can now return every primitive type and \texttt{char list}.
+    \item \textbf{Std Library \& CLI Fixes: } Accurate \texttt{atan}, \texttt{asin} and \texttt{acos}, negative exponents in \texttt{powInt}, padded milliseconds in \texttt{outT}, and \texttt{cera exec} now passes on program arguments. The \texttt{RayTracerMT} example compiles again and no longer skips its first argument.
+    \item \textbf{Closures \& Upvalues: } Added the \texttt{CLOSE\_UPVALUES (0x15)} instruction, closing captured variables when an inner block or switch case ends, rather than only on \texttt{OP\_RETURN}. Lambdas no longer read whatever later reused their captured slot.
+    \item \textbf{Locals \& Natives: } Local variables now shadow built-ins, externs and inline functions, and built-ins and externs can be passed as values (e.g. \texttt{map(lst, intToChars)}). Functions taking \texttt{(a, b)} and functions taking a 2-tuple now share a type.
+    \item \textbf{Parser Additions: } \texttt{()} can be used as a pattern, and negative numbers and constructors count as literals for defaults and top level variables. \texttt{var x: option<int>= None} no longer reads \texttt{>=} as an operator.
+    \item \textbf{Arithmetic: } \texttt{\%} now works on floats, the smallest int divided by $-1$ no longer crashes, and integer overflow is guaranteed to wrap (the VM is built with \texttt{-fwrapv}). \texttt{lcm} no longer overflows when the answer fits, and \texttt{tanh} and \texttt{asinh} work for large inputs.
+    \item \textbf{Built-in Fixes: } \texttt{read} on a folder and failed writes now return \texttt{Error}. \texttt{charsToInt} and \texttt{charsToFloat} reject junk, empty and out of range input, \texttt{randInt} covers all 64 bits, and \texttt{counter(5, 2)} is now empty rather than infinite. \texttt{threadedFold} applies \texttt{init} once, rather than once per thread.
+    \item \textbf{Diagnostics: } Errors no longer leak internal names, \texttt{-d} enables every dump, the token and AST dumps and disassembler are complete, terminal colours reset properly, and VM stack traces stop after 50 frames.
+    \item \textbf{Breaking Changes: } Programs that previously compiled but broke the rules above (duplicate names, wrong argument counts, \texttt{-true}, \texttt{Some} matched without its payload, chars not holding exactly one character, invalid escapes, and externs returning anything other than a primitive or \texttt{char list}) are now rejected. Programs relying on an exit code of 0 from a non-zero \texttt{entry} will notice the change.
+    \item \textbf{Bytecode Version 4: } Existing \texttt{.cerabc} files need to be rebuilt.
 \end{itemize}
 % =========================================================================
 

@@ -247,7 +247,7 @@ inline def arrQs<g>(array: g arr, cmp: (g * g) -> int) : g arr = {
 type stream<g> = Nil | Cons : (g * (unit -> stream<g>));
 
 def counter(start: int, end: int) : stream<int> = {
-    if (start == end) { Nil }
+    if (start >= end) { Nil }
     else {
         Cons(start, func (u : unit) : stream<int> = counter(start + 1, end))
     }

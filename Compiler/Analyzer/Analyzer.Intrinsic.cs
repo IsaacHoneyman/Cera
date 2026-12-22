@@ -107,7 +107,7 @@ public partial class Analyzer
         // in() : char list
         DefineIntrinsic("in", IntrinsicId.In,
             new FuncType(new BaseType(intrT["unit"]), new ListType(new BaseType(intrT["char"]))),
-            1);
+            0);
 
         // read(path: char list) : result<char list, char list>
         DefineIntrinsic("read", IntrinsicId.Read,
@@ -248,7 +248,7 @@ public partial class Analyzer
             3, [gParamToken, hParamToken]);
 
         // threadedMapInter<g, h>(lst: g list, threads: int, f: g -> h) : h list
-        DefineIntrinsic("threadedMapPooled", IntrinsicId.ThreadedMap,
+        DefineIntrinsic("threadedMapPooled", IntrinsicId.ThreadedMapPooled,
             new FuncType(
                 new TupleType([
                     new ListType(gType), 

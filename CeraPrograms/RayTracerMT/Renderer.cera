@@ -2,7 +2,7 @@ hidden import "Intersection.cera";
 hidden import "Collection.cera";
 hidden import "Math.cera";
 hidden import "IO.cera";
-hidden import "Scene.cera";
+import "Scene.cera";
 hidden import "Vector.cera";
 
 

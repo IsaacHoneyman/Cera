@@ -37,8 +37,8 @@ Module *loadModule(const char *file_path)
     SAFE_READ(&version, sizeof(uint32_t), 1, file);
     log_detail("Detected CeraBC Version: %d", version);
 
-    if (version != 3) {
-        log_error("Incompatible CeraBC version. Expected 3 (v1.2), got %d", version);
+    if (version != 4) {
+        log_error("Incompatible CeraBC version. Expected 4 (v1.2.1), got %d. Please rebuild the program", version);
         fclose(file);
         return NULL;
     }
@@ -100,7 +100,7 @@ Module *loadModule(const char *file_path)
                 SAFE_READ(&length, sizeof(uint32_t), 1, file);
 
                 ObjString *str = (ObjString *)allocateObject(sizeof(ObjString), VAL_STRING);
-                str->header.is_pinned = 1;
+                str->header.is_pinned = PINNED_FOREVER;
                 str->length = length;
 
                 str->chars = malloc(length + 1); // +1 for null terminator
@@ -143,6 +143,7 @@ void freeModule(Module *module)
         {
             if (func->constants[c].tag == VAL_STRING)
             {
+                func->constants[c].as.obj->is_pinned = 0;
                 release(func->constants[c]);
             }
         }

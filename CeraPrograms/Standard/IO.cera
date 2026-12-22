@@ -21,7 +21,7 @@ def strF(output: char list, insert: char list list) : char list = {
                     },
                     _ -> {
                         switch (insert) {
-                            [] -> output, 
+                            [] -> concat(take(output, x + 1), cf(skip(output, x + 1), [])),
                             (h::tl) -> {                                
                                 concat(take(output, x), concat(h, cf(skip(output, x + 1), tl)));
                             }
@@ -80,7 +80,7 @@ inline def outC() : unit = {
 
 inline def outT(t: timeOnly) : unit = {
     var TimeOnly(h, m, s, ms) = t;
-    outF("%:%:%.%", [padLeft(h, 2, '0'), padLeft(m, 2, '0'), padLeft(s, 2, '0'), intToChars(ms)]);
+    outF("%:%:%.%", [padLeft(h, 2, '0'), padLeft(m, 2, '0'), padLeft(s, 2, '0'), padLeft(ms, 3, '0')]);
 }
 
 inline def outTN(t: timeOnly) : unit = { outT(t); outN(); }

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Cera.Compiler.Analyzer;
 using Cera.Compiler.Parser;
 using Cera.Compiler.Lexer;
@@ -34,12 +35,43 @@ public partial class Emitter
     private void EmitFailureCleanup(int baseScopeDepth, List<int> failureJumps, int line)
     {
         int varsToPop = Locals.Count - baseScopeDepth;
+        EmitCloseUpvalues(baseScopeDepth, line);
         for (int i = 0; i < varsToPop; i++)
         {
             CurrentChunk.WriteByte(OpCode.POP, line);
         }
 
         failureJumps.Add(CurrentChunk.EmitJump(OpCode.JUMP, line));
+    }
+
+    private void EmitCloseUpvalues(int scopeDepth, int line)
+    {
+        // closures need their own copy before the slot is reused
+        if (!state.Captured.Any(slot => slot >= scopeDepth)) return;
+
+        CurrentChunk.WriteByte(OpCode.CLOSE_UPVALUES, line);
+        CurrentChunk.WriteByte((byte)scopeDepth, line);
+    }
+
+    private void EmitScopeExit(int scopeDepth, int line)
+    {
+        int varsToPop = Locals.Count - scopeDepth;
+        if (varsToPop > 0)
+        {
+            if (scopeDepth > byte.MaxValue) FatalError("Too many local variables in scope, limit is 255.", null);
+
+            EmitCloseUpvalues(scopeDepth, line);
+            CurrentChunk.WriteByte(OpCode.STORE_LOCAL, line);
+            CurrentChunk.WriteByte((byte)scopeDepth, line);
+
+            for (int i = 0; i < varsToPop; i++)
+            {
+                CurrentChunk.WriteByte(OpCode.POP, line);
+            }
+        }
+
+        Locals.RemoveRange(scopeDepth, varsToPop);
+        state.Captured.RemoveWhere(slot => slot >= scopeDepth);
     }
 
     private void CompilePatternCase(IPatternAST pattern, string targetVar, List<int> failureJumps, int baseScopeDepth, int line)
@@ -49,14 +81,14 @@ public partial class Emitter
             case LiteralPattern lit:
                 if (lit.Value.Tag == TokenType.WildCard) break;
 
-                int localIdx = Locals.LastIndexOf(targetVar);
+                int localIdx = FindLocal(state, targetVar);
                 if (localIdx != -1 && localIdx <= byte.MaxValue)
                 {
                     int constIdx = -1;
-                    if (lit.Value.Tag == TokenType.IntLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.Int(long.Parse(lit.Value.Lexeme)));
-                    else if (lit.Value.Tag == TokenType.FloatLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.Float(double.Parse(lit.Value.Lexeme)));
-                    else if (lit.Value.Tag == TokenType.StringLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.String(lit.Value.Lexeme.Trim('"')));
-                    else if (lit.Value.Tag == TokenType.CharLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.Char(char.ConvertToUtf32(lit.Value.Lexeme.Trim('\''), 0)));
+                    if (lit.Value.Tag == TokenType.IntLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.Int(ParseInt(lit.Value)));
+                    else if (lit.Value.Tag == TokenType.FloatLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.Float(ParseFloat(lit.Value)));
+                    else if (lit.Value.Tag == TokenType.StringLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.String(lit.Value.Lexeme[1..^1]));
+                    else if (lit.Value.Tag == TokenType.CharLiteral) constIdx = CurrentChunk.AddConstant(CeraValue.Char(char.ConvertToUtf32(lit.Value.Lexeme[1..^1], 0)));
                     else if (lit.Value.Tag == TokenType.True) constIdx = CurrentChunk.AddConstant(CeraValue.Bool(true));
                     else if (lit.Value.Tag == TokenType.False) constIdx = CurrentChunk.AddConstant(CeraValue.Bool(false));
                     else if (lit.Value.Tag == TokenType.Unit) constIdx = CurrentChunk.AddConstant(CeraValue.Unit());
@@ -302,7 +334,7 @@ public partial class Emitter
 
     private void EmitLoadLocal(string name, int line)
     {
-        int index = Locals.LastIndexOf(name);
+        int index = FindLocal(state, name);
         if (index == -1) FatalError($"Hidden local '{name}' not found.", null);
         if (index > byte.MaxValue) FatalError("Too many local variables in scope, limit is 255.", null);
 
@@ -319,6 +351,9 @@ public partial class Emitter
         }
         else if (con.Payloads.Count > 1)
         {
+            if (con.Payloads.Count > byte.MaxValue)
+                FatalError($"Too many fields in constructor payload {con.Payloads.Count}, max 255", con.ConstructorName);
+
             int trackedPayloads = 0;
             foreach (var p in con.Payloads)
             {
@@ -411,62 +446,49 @@ public partial class Emitter
         if (call.Callee is IdentifierExpr idExpr)
         {
             string fName = res.TryGetValue(idExpr, out string? r) ? r : idExpr.Identifier.Lexeme;
-            Symbol? sym = currentEnv?.Resolve(fName);
+            bool isLocal = FindLocal(state, fName) != -1 || ResolveUpvalue(state, fName) != -1;
+            Symbol? sym = isLocal ? null : currentEnv?.Resolve(fName);
 
             if (sym is FuncSymbol { NativeId: not null } funcSym)
             {
                 if ((int)funcSym.NativeId > byte.MaxValue)
                     FatalError($"Intrinsic ID '{funcSym.NativeId.Value}' exceeds byte limit.", sym.DeclToken);
 
-                int natTrackedArgs = 0;
-                foreach (var arg in call.Arguments)
-                {
-                    EmitExpression(arg);
-                    Locals.Add("<temp_intrinsic_arg>");
-                    natTrackedArgs++;
-                }
-
                 int line = idExpr.Identifier.Line;
+                EmitNativeArguments(call.Arguments, funcSym.Arity, line);
+
                 CurrentChunk.WriteByte(OpCode.CALL_INTRINSIC, line);
                 CurrentChunk.WriteByte((byte)funcSym.NativeId.Value, line);
-                CurrentChunk.WriteByte((byte)call.Arguments.Count, line);
-
-                Locals.RemoveRange(Locals.Count - natTrackedArgs, natTrackedArgs);
+                CurrentChunk.WriteByte((byte)funcSym.Arity, line);
                 return;
             }
-            else if (globalExterns.TryGetValue(fName, out var extDecl))
+            else if (!isLocal && globalExterns.TryGetValue(fName, out var extDecl))
             {
-                int extTrackedArgs = 0;
-                foreach (var arg in call.Arguments)
-                {
-                    EmitExpression(arg);
-                    Locals.Add("<temp_ffi_arg>");
-                    extTrackedArgs++;
-                }
-
                 int line = idExpr.Identifier.Line;
+                EmitNativeArguments(call.Arguments, extDecl.Parameters.Count, line);
 
                 // Extract the library path from the AST (trimming the quotes from the string literal)
-                string libPath = extDecl.PathLiteral.Lexeme.Trim('"');
+                string libPath = extDecl.PathLiteral.Lexeme[1..^1];
                 int libPathIdx = CurrentChunk.AddConstant(CeraValue.String(libPath));
 
-                // Use idExpr.Identifier.Lexeme to get the UNMANGLED C-function name for dlsym
-                int funcNameIdx = CurrentChunk.AddConstant(CeraValue.String(idExpr.Identifier.Lexeme));
+                // Use the declaration's identifier to get the UNMANGLED C-function name for dlsym
+                int funcNameIdx = CurrentChunk.AddConstant(CeraValue.String(extDecl.Identifier.Lexeme));
 
                 if (libPathIdx > ushort.MaxValue || funcNameIdx > ushort.MaxValue)
                     FatalError("Constant pool limit exceeded for FFI strings.", idExpr.Identifier);
 
                 CurrentChunk.WriteByte(OpCode.CALL_FFI, line);
-                CurrentChunk.WriteByte((byte)call.Arguments.Count, line);
+                CurrentChunk.WriteByte((byte)extDecl.Parameters.Count, line);
                 CurrentChunk.WriteByte((byte)(libPathIdx & 0xFF), line);
                 CurrentChunk.WriteByte((byte)((libPathIdx >> 8) & 0xFF), line);
                 CurrentChunk.WriteByte((byte)(funcNameIdx & 0xFF), line);
                 CurrentChunk.WriteByte((byte)((funcNameIdx >> 8) & 0xFF), line);
-                Locals.RemoveRange(Locals.Count - extTrackedArgs, extTrackedArgs);
+                CurrentChunk.WriteByte((byte)GetReturnTag(extDecl.ReturnType), line);
                 return;
             }
 
-            if (inlineFunctions.TryGetValue(fName, out FuncDeclNode? inlineFunc) && !curInlining.Contains(fName))
+            if (!isLocal && inlineFunctions.TryGetValue(fName, out FuncDeclNode? inlineFunc) && !curInlining.Contains(fName)
+                && call.Arguments.Count == inlineFunc.Parameters.Count)
             {
                 curInlining.Add(fName);
                 EmitInlineCall(inlineFunc, call.Arguments, isTail);
@@ -474,10 +496,7 @@ public partial class Emitter
                 return;
             }
 
-            int localIndex = Locals.LastIndexOf(fName);
-            int upvalueIndex = ResolveUpvalue(state, fName);
-
-            if (localIndex == -1 && upvalueIndex == -1 && !globalVariables.ContainsKey(fName))
+            if (!isLocal && !globalVariables.ContainsKey(fName))
             {
                 int funcIndex = GetGlobalFunctionIndex(fName, idExpr.Identifier);
                 int line = idExpr.Identifier.Line;
@@ -533,47 +552,63 @@ public partial class Emitter
         int scopeDepth = Locals.Count;
         int line = func.Identifier.Line;
 
-        for (int i = 0; i < arguments.Count; i++)
+        foreach (var arg in arguments)
         {
-            CurrentChunk.WriteByte(OpCode.PUSH_UNIT, line);
-
+            EmitExpression(arg, false);
             Locals.Add("<inline_arg_temp>");
-
-            EmitExpression(arguments[i], false);
-
-            var paramId = func.Parameters[i].Identifier;
-            string paramName = paramId.Lexeme;
-
-            Locals[^1] = paramName;
-
-            CurrentChunk.WriteByte(OpCode.STORE_LOCAL, line);
-            CurrentChunk.WriteByte((byte)(Locals.Count - 1), line);
-            CurrentChunk.WriteByte(OpCode.POP, line);
         }
 
+        // named after, as args may use the same names
+        for (int i = 0; i < arguments.Count; i++)
+            Locals[scopeDepth + i] = func.Parameters[i].Identifier.Lexeme;
+
+        int callerBase = state.ScopeBase;
+        state.ScopeBase = scopeDepth;
         EmitExpressionBlock(func.Body, isTail);
+        state.ScopeBase = callerBase;
 
-        int varsToPop = Locals.Count - scopeDepth;
-        if (varsToPop > 0)
-        {
-            int returnValLine = (func.Body.ReturnExpression as IdentifierExpr)?.Identifier.Line ?? line;
-
-            CurrentChunk.WriteByte(OpCode.STORE_LOCAL, returnValLine);
-            CurrentChunk.WriteByte((byte)scopeDepth, returnValLine);
-
-            for (int i = 0; i < varsToPop; i++)
-            {
-                CurrentChunk.WriteByte(OpCode.POP, returnValLine);
-            }
-        }
-
-        Locals.RemoveRange(scopeDepth, varsToPop);
+        EmitScopeExit(scopeDepth, (func.Body.ReturnExpression as IdentifierExpr)?.Identifier.Line ?? line);
     }
 
-    private void EmitLambda(LambdaExpr lambda)
+    private void EmitNativeArguments(List<IExprAST> arguments, int arity, int line)
+    {
+        foreach (var arg in arguments)
+        {
+            EmitExpression(arg);
+            Locals.Add("<temp_native_arg>");
+        }
+        Locals.RemoveRange(Locals.Count - arguments.Count, arguments.Count);
+
+        if (arity == 0 && arguments.Count == 1) CurrentChunk.WriteByte(OpCode.POP, line); // f(())
+    }
+
+    private static CeraValue.ValueTag GetReturnTag(ITypeAST type)
+    {
+        return type is BaseType b ? b.TypeName.Tag switch
+        {
+            TokenType.Float => CeraValue.ValueTag.Float,
+            TokenType.Bool => CeraValue.ValueTag.Bool,
+            TokenType.Char => CeraValue.ValueTag.Char,
+            TokenType.Unit => CeraValue.ValueTag.Unit,
+            _ => CeraValue.ValueTag.Int
+        } : CeraValue.ValueTag.String;
+    }
+
+    private void EmitNativeAsValue(IdentifierExpr id, int arity)
+    {
+        // natives have no function index, wrap in a lambda
+        List<Token> args = [.. Enumerable.Range(0, arity).Select(i =>
+            new Token(TokenType.Identifier, $"<native_arg_{i}>", id.Identifier.Line, id.Identifier.Column, id.Identifier.File))];
+
+        BaseType unknown = new(Token.None());
+        EmitLambda(new LambdaExpr([.. args.Select(a => new ParamNode(a, unknown, null))], unknown,
+            new CallExpr(id, [.. args.Select(a => new IdentifierExpr(a))])));
+    }
+
+    private void EmitLambda(LambdaExpr lambda, string name = "<closure_reserved>")
     {
         int line = lambda.Parameters.FirstOrDefault()?.Identifier.Line ?? 0;
-        var (functionIndex, captures) = CompileAnonymousFunction(lambda);
+        var (functionIndex, captures) = CompileAnonymousFunction(lambda, name);
         if (functionIndex <= byte.MaxValue)
         {
             CurrentChunk.WriteByte(OpCode.LOAD_FUNCTION, line);
@@ -599,18 +634,22 @@ public partial class Emitter
         {
             // isLocal == 1 means "grab from the current stack frame"
             // isLocal == 0 means "grab from the current closure's upvalues"
+            if (capture.Index > byte.MaxValue) FatalError("Too many local variables in scope, limit is 255.", GetLeadToken(lambda));
             CurrentChunk.WriteByte(capture.IsLocal ? (byte)1 : (byte)0, line);
             CurrentChunk.WriteByte((byte)capture.Index, line);
         }
     }
 
     private (int functionIndex, List<(string Name, bool IsLocal, int Index)> captures)
-        CompileAnonymousFunction(LambdaExpr lambda)
+        CompileAnonymousFunction(LambdaExpr lambda, string name)
     {
+        if (lambda.Parameters.Count > byte.MaxValue)
+            FatalError($"Too many parameters in lambda ({lambda.Parameters.Count}), max 255.", GetLeadToken(lambda));
+
         FuncState previousState = state;
         state = new FuncState(diag) { Enclosing = previousState };
 
-        Locals.Add("<closure_reserved>"); // padding for VM
+        Locals.Add(name); // the running closure, for recursion
 
         foreach (var param in lambda.Parameters)
             Locals.Add(param.Identifier.Lexeme);
@@ -710,26 +749,18 @@ public partial class Emitter
                 if (varDecl.Pattern is IdPattern idPat)
                 {
                     // --- Branch 1: Traditional Stack Push (Preserves Lambda Recursion) ---
-                    CurrentChunk.WriteByte(OpCode.PUSH_UNIT, line);
-                    Locals.Add(idPat.Identifier.Lexeme);
-                    EmitExpression(varDecl.Initializer, false);
+                    if (varDecl.Initializer is LambdaExpr lambda) EmitLambda(lambda, idPat.Identifier.Lexeme);
+                    else EmitExpression(varDecl.Initializer, false);
 
-                    CurrentChunk.WriteByte(OpCode.STORE_LOCAL, line);
-                    CurrentChunk.WriteByte((byte)(Locals.Count - 1), line);
-                    CurrentChunk.WriteByte(OpCode.POP, line);
+                    Locals.Add(idPat.Identifier.Lexeme);
                 }
                 else
                 {
                     // --- Branch 2: Structural Stack Unpacking ---
-                    CurrentChunk.WriteByte(OpCode.PUSH_UNIT, line);
-                    string targetVar = $"<var_target_{Guid.NewGuid().ToString()[..8]}>";
-                    Locals.Add(targetVar);
-
                     EmitExpression(varDecl.Initializer, false);
 
-                    CurrentChunk.WriteByte(OpCode.STORE_LOCAL, line);
-                    CurrentChunk.WriteByte((byte)(Locals.Count - 1), line);
-                    CurrentChunk.WriteByte(OpCode.POP, line);
+                    string targetVar = $"<var_target_{Guid.NewGuid().ToString()[..8]}>";
+                    Locals.Add(targetVar);
 
                     int scopeDepthBefore = Locals.Count;
                     List<int> failureJumps = [];
@@ -756,21 +787,7 @@ public partial class Emitter
 
         EmitExpression(block.ReturnExpression, isTail);
 
-        int varsToPop = Locals.Count - scopeDepth;
-        if (varsToPop > 0)
-        {
-            int line = (block.ReturnExpression as IdentifierExpr)?.Identifier.Line ?? 0;
-
-            CurrentChunk.WriteByte(OpCode.STORE_LOCAL, line);
-            CurrentChunk.WriteByte((byte)scopeDepth, line);
-
-            for (int i = 0; i < varsToPop; i++)
-            {
-                CurrentChunk.WriteByte(OpCode.POP, line);
-            }
-        }
-
-        Locals.RemoveRange(scopeDepth, varsToPop);
+        EmitScopeExit(scopeDepth, (block.ReturnExpression as IdentifierExpr)?.Identifier.Line ?? 0);
     }
 
     private void EmitSwitchExpression(SwitchExpr sw, bool isTail)
@@ -802,6 +819,7 @@ public partial class Emitter
             int rootTargetIndex = Locals.IndexOf(rootTarget);
             if (rootTargetIndex > byte.MaxValue) FatalError("Too many local variables in scope. Limit is 255.", sw.Operator);
 
+            EmitCloseUpvalues(scopeDepthBeforeCase, sw.Operator.Line);
             CurrentChunk.WriteByte(OpCode.STORE_LOCAL, sw.Operator.Line);
             CurrentChunk.WriteByte((byte)rootTargetIndex, sw.Operator.Line);
 
@@ -821,6 +839,7 @@ public partial class Emitter
             }
 
             Locals.RemoveRange(scopeDepthBeforeCase, variablesPushed);
+            state.Captured.RemoveWhere(slot => slot >= scopeDepthBeforeCase);
         }
 
         CurrentChunk.WriteByte(OpCode.MATCH_FAIL, sw.Operator.Line);
@@ -941,7 +960,7 @@ public partial class Emitter
         string name = res.TryGetValue(id, out string? r) ? r : id.Identifier.Lexeme;
         int line = id.Identifier.Line;
 
-        int index = Locals.LastIndexOf(name);
+        int index = FindLocal(state, name);
         if (index != -1)
         {
             if (index > byte.MaxValue) FatalError("Too many local variables in scope. Limit is 255.", id.Identifier);
@@ -962,6 +981,18 @@ public partial class Emitter
         if (globalVariables.TryGetValue(name, out IExprAST? globalInit))
         {
             EmitExpression(globalInit);
+            return;
+        }
+
+        if (currentEnv?.Resolve(name) is FuncSymbol { NativeId: not null } native)
+        {
+            EmitNativeAsValue(id, native.Arity);
+            return;
+        }
+
+        if (globalExterns.TryGetValue(name, out var ext))
+        {
+            EmitNativeAsValue(id, ext.Parameters.Count);
             return;
         }
 
@@ -988,6 +1019,15 @@ public partial class Emitter
         CurrentChunk.WriteByte((byte)0, line);
     }
 
+    private long ParseInt(Token literal)
+    {
+        if (!long.TryParse(literal.Lexeme, NumberStyles.None, CultureInfo.InvariantCulture, out long value))
+            FatalError($"Integer literal '{literal.Lexeme}' does not fit in a 64-bit int", literal);
+        return value;
+    }
+
+    private static double ParseFloat(Token literal) { return double.Parse(literal.Lexeme, CultureInfo.InvariantCulture); }
+
     private void EmitLiteral(LiteralExpr lit)
     {
         int line = lit.Value.Line;
@@ -998,7 +1038,7 @@ public partial class Emitter
             case TokenType.False: CurrentChunk.WriteByte((byte)OpCode.PUSH_FALSE, line); break;
             case TokenType.Unit: CurrentChunk.WriteByte((byte)OpCode.PUSH_UNIT, line); break;
             case TokenType.IntLiteral:
-                long intVal = long.Parse(lit.Value.Lexeme);
+                long intVal = ParseInt(lit.Value);
                 if (intVal == 0) CurrentChunk.WriteByte((byte)OpCode.PUSH_0, line);
                 else if (intVal == 1) CurrentChunk.WriteByte((byte)OpCode.PUSH_1, line);
                 else if (intVal >= sbyte.MinValue && intVal <= sbyte.MaxValue)
@@ -1013,13 +1053,13 @@ public partial class Emitter
                 }
                 break;
             case TokenType.FloatLiteral:
-                double floatVal = double.Parse(lit.Value.Lexeme);
+                double floatVal = ParseFloat(lit.Value);
                 int fIdx = CurrentChunk.AddConstant(CeraValue.Float(floatVal));
                 EmitLoadConst(fIdx, line);
                 break;
 
             case TokenType.CharLiteral:
-                string rawChar = lit.Value.Lexeme.Trim('\'');
+                string rawChar = lit.Value.Lexeme[1..^1];
                 int codePoint = char.ConvertToUtf32(rawChar, 0);
 
                 CurrentChunk.WriteByte((byte)OpCode.PUSH_CHAR, line);
@@ -1030,7 +1070,7 @@ public partial class Emitter
                 break;
 
             case TokenType.StringLiteral:
-                string rawStr = lit.Value.Lexeme.Trim('"');
+                string rawStr = lit.Value.Lexeme[1..^1];
                 int strIdx = CurrentChunk.AddConstant(CeraValue.String(rawStr));
                 EmitLoadConst(strIdx, line);
                 break;
